@@ -1,4 +1,5 @@
-import { chat, extractJson } from './client'
+import { extractJson } from './client'
+import { requestJsonWithStream } from './streaming'
 import type { APIConfig, LoreEntry, Secret } from '@/types'
 
 // 多智能体模式的请求层：导演 / NPC / 玩家角色 / 旁白 / 群众 / 摘要 / 压缩。
@@ -8,13 +9,21 @@ import type { APIConfig, LoreEntry, Secret } from '@/types'
 //    世界名、字数上限、候选列表等变动内容一律放 user。
 // 3. 台词格式：括号外的一切都是台词，括号内是动作/神态；不使用引号包裹台词。
 
-async function askJson(system: string, user: string, config: APIConfig): Promise<Record<string, any>> {
-  const content = await chat(
+async function askJson(
+  system: string,
+  user: string,
+  config: APIConfig,
+  streamField?: string,
+  onDelta?: (delta: string) => void,
+): Promise<Record<string, any>> {
+  const content = await requestJsonWithStream(
     [
       { role: 'system', content: system },
       { role: 'user', content: user },
     ],
     config,
+    streamField ?? '',
+    onDelta,
   )
   const data = extractJson(content)
   if (!data || typeof data !== 'object') throw new Error('模型未返回有效 JSON')
@@ -193,7 +202,11 @@ ${JSON_RULE}
   "audience": ["只有这些人能听到时的 charId，公开说话则省略"]
 }`
 
-export async function generateNpcSpeech(input: NpcInput, config: APIConfig): Promise<NpcResult> {
+export async function generateNpcSpeech(
+  input: NpcInput,
+  config: APIConfig,
+  onSpeechDelta?: (delta: string) => void,
+): Promise<NpcResult> {
   const offline =
     input.offlineDays && input.offlineDays > 0
       ? `\n【你与这些人已分别 ${input.offlineDays} 天】先用 2-4 句推断这段时间你在做什么、身在何处、心态有何变化，作为记忆写入 memoryAppend（用"第X天：……"），再输出你此刻的言行。`
@@ -226,7 +239,7 @@ ${input.lore || '（无）'}
 
 【当前时间】${input.clockText}${offline}${input.extra ? `\n\n${input.extra}` : ''}`
 
-  const data = await askJson(NPC_SYSTEM, user, config)
+  const data = await askJson(NPC_SYSTEM, user, config, 'speech', onSpeechDelta)
   return {
     speech: str(data.speech),
     stance: str(data.stance),
@@ -373,7 +386,11 @@ ${JSON_RULE}
   "presence": ["在场 charId，可选"]
 }`
 
-export async function generateNarration(input: NarratorInput, config: APIConfig): Promise<NarratorResult> {
+export async function generateNarration(
+  input: NarratorInput,
+  config: APIConfig,
+  onNarrationDelta?: (delta: string) => void,
+): Promise<NarratorResult> {
   const secretText = input.secrets.length
     ? input.secrets
         .map(
@@ -410,7 +427,7 @@ ${expiredText}
 【当前在场的角色】
 ${input.presence.map((p) => `${p.name}（${p.id}）`).join('、') || '（无）'}${input.extra ? `\n\n${input.extra}` : ''}`
 
-  const data = await askJson(NARRATOR_SYSTEM, user, config)
+  const data = await askJson(NARRATOR_SYSTEM, user, config, 'narration', onNarrationDelta)
   const secretUpdates: Array<{ id: string; status: 'fired' | 'expired' }> = Array.isArray(data.secretUpdates)
     ? data.secretUpdates
         .map((x: any) => ({
@@ -487,7 +504,11 @@ ${JSON_RULE}
   "speech": "（动作）一句话"
 }`
 
-export async function generateCrowd(input: CrowdInput, config: APIConfig): Promise<CrowdResult> {
+export async function generateCrowd(
+  input: CrowdInput,
+  config: APIConfig,
+  onSpeechDelta?: (delta: string) => void,
+): Promise<CrowdResult> {
   const user = `【世界】${input.worldName}
 【当前时间】${input.clockText}
 ${input.focus ? `【你扮演】${input.focus}` : '【你扮演】场景里随便一个次要人物（自己起个合适的称呼）'}
@@ -501,7 +522,7 @@ ${input.recent || '（暂无）'}
 【你知道的设定】
 ${input.lore || '（无）'}`
 
-  const data = await askJson(CROWD_SYSTEM, user, config)
+  const data = await askJson(CROWD_SYSTEM, user, config, 'speech', onSpeechDelta)
   return { name: str(data.name) || input.focus || '路人', speech: str(data.speech) }
 }
 

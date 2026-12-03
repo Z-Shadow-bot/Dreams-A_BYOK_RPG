@@ -1,4 +1,5 @@
 import { chat, extractJson, AIError } from './client'
+import { requestJsonWithStream } from './streaming'
 import {
   buildActionSystemPrompt,
   bagDetailRule,
@@ -380,14 +381,17 @@ export async function generateCharacter(
   opts: { summarize?: boolean; expand?: boolean } = {},
   detailedBag: boolean = false,
   hiddenPreset?: string,
+  onNarration?: (delta: string) => void,
 ): Promise<AIResponse> {
   const { min, max } = narrationRange(config)
-  const content = await chat(
+  const content = await requestJsonWithStream(
     [
       { role: 'system', content: buildActionSystemPrompt(min, max) },
       { role: 'user', content: buildCharacterGenPrompt(world, userInput, min, max, opts, hiddenPreset, getLoreCfg()) + bagDetailRule(detailedBag) },
     ],
     config,
+    'narration',
+    onNarration,
     { search: config.webSearch },
   )
   const data = extractJson(content) as Record<string, any>
@@ -411,13 +415,14 @@ export async function generateAction(
   onRecoverStart?: () => void,
   unseenNpc?: LoreEntry,
   extraInstruction?: string,
+  onNarration?: (delta: string) => void,
 ): Promise<AIResponse> {
   const { min, max } = narrationRange(config)
   const system = buildActionSystemPrompt(min, max, world, detailedBag, true)
   const st = useSettingsStore()
   const rules: AdventureRules = { eventFrequency: st.eventFrequency, difficulty: st.difficulty, narrativeDetail: st.narrativeDetail }
   try {
-    const content = await chat(
+    const content = await requestJsonWithStream(
       [
         { role: 'system', content: system },
         {
@@ -428,6 +433,8 @@ export async function generateAction(
         },
       ],
       config,
+      'narration',
+      onNarration,
     )
     const data = extractJson(content) as Record<string, any>
     return {
@@ -440,7 +447,7 @@ export async function generateAction(
     if (e instanceof AIError && e.truncated) {
       // 输出被截断：按用户设置的策略自动降级重试，避免再次截断
       onRecoverStart?.()
-      return recoverAction(world, currentSave, userInput, lastNarration, config, detailedBag, narrativeSpeed, unseenNpc)
+      return recoverAction(world, currentSave, userInput, lastNarration, config, detailedBag, narrativeSpeed, unseenNpc, onNarration)
     }
     throw e
   }
@@ -554,6 +561,7 @@ async function recoverAction(
   detailedBag: boolean,
   narrativeSpeed: NarrativeSpeed,
   unseenNpc?: LoreEntry,
+  onNarration?: (delta: string) => void,
 ): Promise<AIResponse> {
   const { min, max } = narrationRange(config)
   const system = buildActionSystemPrompt(min, max, world, detailedBag, true)
@@ -561,7 +569,7 @@ async function recoverAction(
   const rules: AdventureRules = { eventFrequency: st.eventFrequency, difficulty: st.difficulty, narrativeDetail: st.narrativeDetail }
   const loreCfg = getLoreCfg()
   // split：第 1 次生成叙事+选项+存档变化，第 2 次生成世界书更新
-  const p1 = await chat(
+  const p1 = await requestJsonWithStream(
     [
       { role: 'system', content: system },
       {
@@ -570,6 +578,8 @@ async function recoverAction(
       },
     ],
     config,
+    'narration',
+    onNarration,
   )
   const d1 = extractJson(p1) as Record<string, any>
   const narration = typeof d1.narration === 'string' ? d1.narration : ''

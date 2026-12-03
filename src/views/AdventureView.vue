@@ -69,7 +69,7 @@ watch(
 )
 const maStream = ref<HTMLElement | null>(null)
 watch(
-  () => ma.messages.length,
+  () => [ma.messages.length, ma.streamBubble?.text.length ?? 0] as const,
   async () => {
     if (!isMultiAgent.value) return
     await nextTick()
@@ -501,6 +501,9 @@ async function rollback() {
       <button class="start-btn" :disabled="adventure.loading || !startInput.trim()" @click="begin">
         {{ adventure.loading ? '正在生成…' : '开始冒险' }}
       </button>
+      <div v-if="adventure.loading && adventure.streamNarration" class="stream-preview">
+        {{ adventure.streamNarration }}<span class="stream-caret">▍</span>
+      </div>
     </div>
 
     <!-- 冒险中 -->
@@ -525,7 +528,11 @@ async function rollback() {
             </div>
             <div class="ma-text">{{ m.text }}</div>
           </div>
-          <div v-if="ma.turnLoading" class="ma-thinking">
+          <div v-if="ma.streamBubble" class="ma-msg" :class="{ narrator: ma.streamBubble.speakerId === NARRATOR_ID, self: ma.streamBubble.speakerId === PLAYER_ID }">
+            <div class="ma-speaker">{{ ma.streamBubble.speakerName }}</div>
+            <div class="ma-text">{{ ma.streamBubble.text }}<span class="stream-caret">▍</span></div>
+          </div>
+          <div v-if="ma.turnLoading && !ma.streamBubble" class="ma-thinking">
             推进中 {{ ma.beatsDone }}/{{ ma.beatsTotal || 1 }}…
           </div>
         </div>
@@ -592,7 +599,8 @@ async function rollback() {
               </div>
             </template>
             <template v-else>
-              <span>{{ currentPage?.narration }}</span>
+              <span v-if="adventure.loading && adventure.streamNarration">{{ adventure.streamNarration }}<span class="stream-caret">▍</span></span>
+              <span v-else>{{ currentPage?.narration }}</span>
               <div v-if="isLatest && settings.allowRewrite" class="rewrite-hint">双击本页内容可编辑改写</div>
             </template>
           </div>
@@ -864,6 +872,25 @@ async function rollback() {
 }
 .start-btn:disabled {
   opacity: 0.4;
+}
+.stream-preview {
+  white-space: pre-wrap;
+  line-height: 1.8;
+  font-size: 14px;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  max-height: 40vh;
+  overflow-y: auto;
+}
+.stream-caret {
+  color: var(--active);
+  animation: streamBlink 1s steps(1) infinite;
+}
+@keyframes streamBlink {
+  50% { opacity: 0; }
 }
 .mode-row {
   display: flex;

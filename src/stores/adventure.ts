@@ -126,6 +126,7 @@ export const useAdventureStore = defineStore('adventure', {
     currentIndex: -1,
     savePoints: [] as SavePoint[],
     loading: false,
+    streamNarration: '', // 流式生成：本轮正在逐字显示的正文（仅展示用，不持久化；空串表示重置）
     error: null as string | null,
     opened: false,
     lastInput: null as string | null,
@@ -161,6 +162,10 @@ export const useAdventureStore = defineStore('adventure', {
     },
   },
   actions: {
+    // 流式正文回调：delta 为空串表示重新开始（重试/截断回退时清空）
+    onStreamNarration(delta: string) {
+      this.streamNarration = delta ? this.streamNarration + delta : ''
+    },
     async open(worldId: string | null) {
       if (this.worldId === worldId && this.opened) return
       this.worldId = worldId
@@ -172,6 +177,7 @@ export const useAdventureStore = defineStore('adventure', {
       this.savePoints = []
       this.error = null
       this.loading = false
+      this.streamNarration = ''
       this.loadingEndTime = Date.now()
       this.opened = false
       this.lastInput = null
@@ -292,6 +298,7 @@ export const useAdventureStore = defineStore('adventure', {
       this.loading = true
       this.error = null
       this.recoveryNote = null
+      this.streamNarration = ''
       savePendingRequest({ worldId, mode: 'start', input: characterInput, opts, hiddenPreset, startedAt: Date.now() })
       try {
         let actualInput = characterInput
@@ -325,6 +332,7 @@ export const useAdventureStore = defineStore('adventure', {
           opts,
           useSettingsStore().detailedBag,
           hiddenPreset,
+          this.onStreamNarration,
         )
         if (this.worldId !== worldId) return
         result.options = await ensureOptions(result.options, result.narration, config, useSettingsStore().optionFallback)
@@ -359,7 +367,8 @@ export const useAdventureStore = defineStore('adventure', {
         this.error = errorMessage(e, useSettingsStore().devMode)
       } finally {
         this.loading = false
-      this.loadingEndTime = Date.now()
+        this.streamNarration = ''
+        this.loadingEndTime = Date.now()
         clearPendingRequest()
       }
     },
@@ -404,6 +413,7 @@ export const useAdventureStore = defineStore('adventure', {
       this.loading = true
       this.error = null
       this.recoveryNote = null
+      this.streamNarration = ''
       savePendingRequest({ worldId, mode: 'action', input, startedAt: Date.now() })
       try {
         const lastNarration = this.currentPage?.narration
@@ -441,9 +451,11 @@ export const useAdventureStore = defineStore('adventure', {
           s.narrativeSpeed,
           () => {
             this.recoveryNote = '文本较长，正在优化生成方式，请稍候…'
+            this.streamNarration = '' // 截断后换用拆分重试，已流出的文本作废
           },
           unseenNpc,
           extraInstruction,
+          this.onStreamNarration,
         )
         if (this.worldId !== worldId) return
         result.options = await ensureOptions(result.options, result.narration, config, s.optionFallback)
@@ -501,7 +513,8 @@ export const useAdventureStore = defineStore('adventure', {
         this.pendingRetry = null
       } finally {
         this.loading = false
-      this.loadingEndTime = Date.now()
+        this.streamNarration = ''
+        this.loadingEndTime = Date.now()
         this.recoveryNote = null
         clearPendingRequest()
       }

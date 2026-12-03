@@ -24,7 +24,7 @@ export class AIError extends Error {
 }
 
 // 把常见 HTTP 状态码翻译成小白可懂的中文
-function httpErrorHint(status: number): string {
+export function httpErrorHint(status: number): string {
   switch (status) {
     case 400:
       return '请求参数有误，请检查「我的」页面填写的模型名称与 API 地址'
@@ -228,12 +228,22 @@ function applyThinking(payload: Record<string, unknown>, model: string, deepThin
   }
 }
 
-// 核心调用：组装请求 → CapacitorHttp 原生直连 → 返回 AI 文本
-export async function chat(
+// 组装一次 AI 请求的 url / headers / payload；普通请求与流式请求共用，
+// 保证两者在 Key、思考参数、联网引导上行为一致。
+export interface AiRequestSpec {
+  url: string
+  headers: Record<string, string>
+  payload: Record<string, unknown>
+  connectTimeout: number
+  readTimeout: number
+  waitSeconds: number
+}
+
+export async function buildAiRequest(
   messages: ChatMessage[],
   config: APIConfig,
-  opts: { search?: boolean } = {},
-): Promise<string> {
+  opts: { search?: boolean; stream?: boolean } = {},
+): Promise<AiRequestSpec> {
   const key = await getApiKey()
   if (!key) throw new AIError('尚未配置 API Key，请前往「我的」页面填写并保存')
 
@@ -248,10 +258,12 @@ export async function chat(
     model: config.model,
     messages,
     temperature: config.temperature,
-
-    stream: false,
+    stream: opts.stream === true,
     response_format: { type: 'json_object' },
   }
+  // 流式输出时去掉结构化输出约束：部分服务商不允许 stream 与 response_format 同时使用，
+  // 提示词本身已要求纯 JSON，extractJson 也有容错解析。
+  if (opts.stream) delete payload.response_format
   applyThinking(payload, config.model, !!config.deepThink)
 
   // 联网搜索引导：仅由「一次性创作」类请求（生成世界 / 完善设定 / 写世界书 / 设计事件）传入，
@@ -270,9 +282,23 @@ export async function chat(
 
   // 最大等待时间由用户在「我的」页面设置，默认 180 秒
   const waitSeconds = config.maxWaitTime && config.maxWaitTime > 0 ? config.maxWaitTime : 180
-  const connectTimeout = 30_000
-  const readTimeout = Math.round(waitSeconds * 1000)
+  return {
+    url,
+    headers,
+    payload,
+    connectTimeout: 30_000,
+    readTimeout: Math.round(waitSeconds * 1000),
+    waitSeconds,
+  }
+}
 
+// 核心调用：组装请求 → CapacitorHttp 原生直连 → 返回 AI 文本
+export async function chat(
+  messages: ChatMessage[],
+  config: APIConfig,
+  opts: { search?: boolean } = {},
+): Promise<string> {
+  const { url, headers, payload, connectTimeout, readTimeout } = await buildAiRequest(messages, config, opts)
   const startedAt = Date.now()
   console.log(`[ai] chat开始: model=${config.model} url=${url} msgs=${messages.length} readTimeout=${readTimeout}ms`)
   // 请求期间启动前台服务保活：避免 App 挂后台时进程被系统冻结导致网络连接中断

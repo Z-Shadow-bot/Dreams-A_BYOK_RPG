@@ -97,6 +97,8 @@ export const useMaStore = defineStore('multiagent', {
     error: null as string | null,
     pendingPlayer: false, // 当前是否轮到玩家（显示选项、等待输入）
     currentOptions: [] as string[],
+    // 流式展示中的一条消息（仅展示用，不持久化；null = 无）
+    streamBubble: null as { speakerId: string; speakerName: string; text: string } | null,
     beatsDone: 0,
     beatsTotal: 0,
     pendingOnce: '', // 本次提交的一次性指令指示（跳过/换场/回顾），用完即清
@@ -120,9 +122,24 @@ export const useMaStore = defineStore('multiagent', {
     },
   },
   actions: {
+    // 流式正文回调：delta 为空串表示清空；同一发言者连续到达时追加到同一气泡
+    onStreamMessage(payload: { speakerId: string; speakerName: string; delta: string }) {
+      if (!payload.delta) {
+        this.streamBubble = null
+        return
+      }
+      if (
+        this.streamBubble?.speakerId !== payload.speakerId ||
+        this.streamBubble?.speakerName !== payload.speakerName
+      ) {
+        this.streamBubble = { speakerId: payload.speakerId, speakerName: payload.speakerName, text: '' }
+      }
+      this.streamBubble.text += payload.delta
+    },
     async open(worldId: string) {
       if (this.worldId === worldId && this.ma) return
       this.loading = true
+      this.streamBubble = null
       try {
         let ma = await getMaState(worldId)
         if (!ma) {
@@ -659,6 +676,7 @@ export const useMaStore = defineStore('multiagent', {
               .join('\n\n') || undefined,
         },
         st.config,
+        (delta) => this.onStreamMessage({ speakerId: NARRATOR_ID, speakerName: '旁白', delta }),
       )
 
       if (res.narration) {
@@ -674,6 +692,7 @@ export const useMaStore = defineStore('multiagent', {
         ma.sceneAsOfSeq = msg.seq
         ma.lastSpeakerId = NARRATOR_ID
       }
+      this.streamBubble = null
       if (res.sceneState) ma.sceneState = res.sceneState
       if (res.eventType) ma.eventType = res.eventType
       // 清理请求已随本轮下发，无论模型是否全部照做都不再重复下发（避免每拍都带清理指令）
@@ -744,8 +763,12 @@ export const useMaStore = defineStore('multiagent', {
           focus,
         },
         st.config,
+        (delta) => this.onStreamMessage({ speakerId: CROWD_ID, speakerName: focus || '路人', delta }),
       )
-      if (!res.speech) return
+      if (!res.speech) {
+        this.streamBubble = null
+        return
+      }
       await this.appendMessage({
         worldId: world.id,
         speakerId: CROWD_ID,
@@ -755,6 +778,7 @@ export const useMaStore = defineStore('multiagent', {
         appliedTo: [],
         meta: { day: ma.clockDay, minute: ma.clockMinute },
       })
+      this.streamBubble = null
       ma.lastSpeakerId = CROWD_ID
       await this.persistMa()
     },
@@ -787,9 +811,13 @@ export const useMaStore = defineStore('multiagent', {
               .join('\n\n') || undefined,
         },
         st.config,
+        (delta) => this.onStreamMessage({ speakerId: charId, speakerName: agent.name, delta }),
       )
 
-      if (!res.speech) return
+      if (!res.speech) {
+        this.streamBubble = null
+        return
+      }
 
       // 记忆增量：先删行，再追加
       let memory = agent.memory
@@ -821,6 +849,7 @@ export const useMaStore = defineStore('multiagent', {
         appliedTo: [],
         meta: { day: ma.clockDay, minute: ma.clockMinute },
       })
+      this.streamBubble = null
       ma.lastSpeakerId = charId
       this.advanceClockLocal(res.timeAdvanceMinutes)
       // 本轮开口的 NPC 视为在场
@@ -959,6 +988,7 @@ export const useMaStore = defineStore('multiagent', {
         this.error = errorMessage(e, st.devMode)
         return false
       } finally {
+        this.streamBubble = null
         if (this.worldId === worldId && this.ma) {
           this.ma.beat += 1
           this.turnLoading = false
@@ -976,6 +1006,7 @@ export const useMaStore = defineStore('multiagent', {
     async submit(input?: string) {
       const ma = this.ma
       if (!ma) return
+      this.streamBubble = null
       this.pendingPlayer = false
       this.currentOptions = []
       this.pendingOnce = ''
@@ -1045,6 +1076,7 @@ export const useMaStore = defineStore('multiagent', {
     },
 
     async resetTurnState() {
+      this.streamBubble = null
       this.pendingPlayer = false
       this.currentOptions = []
       this.beatsDone = 0
@@ -1063,6 +1095,7 @@ export const useMaStore = defineStore('multiagent', {
       this.ma = maState
       this.agents = [...agents]
       this.messages = [...messages].sort((a, b) => a.seq - b.seq)
+      this.streamBubble = null
       this.pendingPlayer = false
       this.currentOptions = []
       this.beatsDone = 0
@@ -1082,6 +1115,7 @@ export const useMaStore = defineStore('multiagent', {
       this.ma = null
       this.agents = []
       this.messages = []
+      this.streamBubble = null
       this.pendingPlayer = false
       this.currentOptions = []
       this.beatsDone = 0

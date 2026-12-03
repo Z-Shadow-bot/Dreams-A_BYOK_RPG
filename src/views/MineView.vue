@@ -547,6 +547,18 @@ async function doClearLog() {
         <span class="toggle-arrow">{{ genSettingsOpen ? '▾' : '▸' }}</span>
       </button>
       <template v-if="genSettingsOpen">
+        <label class="dev-row stream-row">
+          <input
+            type="checkbox"
+            :checked="settings.streamGeneration"
+            @change="settings.setStreamGeneration(($event.target as HTMLInputElement).checked)"
+          />
+          <span>流式生成</span>
+        </label>
+        <p class="setting-hint standalone">
+          开启后，冒险页的叙事正文随模型生成逐字显示（普通模式正文、多智能体的旁白与角色发言）；选项不会流式显示，也不会显示存档、世界书更新等不进入剧情的内容。关闭则等全部生成完毕再显示。默认关闭。
+        </p>
+
         <div class="range-row">
           <div class="setting-control">
             <label class="field-label">每轮叙事字数下限</label>
@@ -1119,6 +1131,10 @@ async function doClearLog() {
 }
 .deep-think-row {
   margin-top: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+.stream-row {
   font-weight: 600;
   color: var(--text);
 }

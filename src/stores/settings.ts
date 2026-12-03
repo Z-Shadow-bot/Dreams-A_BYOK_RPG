@@ -17,6 +17,7 @@ const BGM_MUTED_KEY = 'bgm_muted'
 const BAG_DETAIL_KEY = 'bag_detail'
 const NARRATIVE_SPEED_KEY = 'narrative_speed'
 const NARRATIVE_DETAIL_KEY = 'narrative_detail'
+const STREAM_GENERATION_KEY = 'stream_generation'
 const AUTO_SAVE_KEY = 'auto_save'
 const AUTO_SAVE_INTERVAL_KEY = 'auto_save_interval'
 const MANUAL_PROFILE_KEY = 'manual_profile'
@@ -75,6 +76,7 @@ export const useSettingsStore = defineStore('settings', {
     detailedBag: false, // 精细化背包描述：对物品生成更精细的 state 描述
     narrativeSpeed: 'normal' as NarrativeSpeed, // 叙事推进速度：精细/正常/快速/极速，控制每轮叙事推进的幅度
     narrativeDetail: 'normal' as NarrativeDetail, // 描写细致程度：简洁/常规/精细/极致，仅影响叙事描写，不影响存档与世界书
+    streamGeneration: false, // 流式生成：开启后冒险页正文逐字显示（选项不流式）；默认关闭
     autoSave: true, // 自动存档
     autoSaveInterval: 10, // 自动存档周期（每 N 页存档一次）
     manualProfile: false, // 手动更新设定：开启后 AI 不得修改玩家角色人设
@@ -152,6 +154,12 @@ export const useSettingsStore = defineStore('settings', {
           nd === 'brief' || nd === 'detailed' || nd === 'extreme' ? nd : 'normal'
       } catch {
         this.narrativeDetail = 'normal'
+      }
+      try {
+        const sg = await getSetting<boolean>(STREAM_GENERATION_KEY)
+        this.streamGeneration = sg === true
+      } catch {
+        this.streamGeneration = false
       }
       try {
         const a = await getSetting<boolean>(AUTO_SAVE_KEY)
@@ -393,6 +401,10 @@ export const useSettingsStore = defineStore('settings', {
       } catch {
         // 保存失败不阻塞设置生效
       }
+    },
+    async setStreamGeneration(v: boolean) {
+      this.streamGeneration = v === true
+      try { await putSetting(STREAM_GENERATION_KEY, this.streamGeneration) } catch { /* 保存失败不阻塞开关生效 */ }
     },
     async setAutoSave(v: boolean) {
       this.autoSave = v

@@ -1,5 +1,5 @@
 // 应用版本号与更新日志（发版时在此维护）
-export const APP_VERSION = '2.2.0'
+export const APP_VERSION = '2.3.0'
 
 export interface ChangelogEntry {
   version: string
@@ -8,6 +8,16 @@ export interface ChangelogEntry {
 }
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '2.3.0',
+    date: '2026-12-03',
+    items: [
+      '新增「流式生成」开关（我的-生成设置，默认关闭）：开启后冒险页正文随模型生成逐字显示，选项不会流式显示，也不会显示存档、世界书更新等不进入剧情的内容',
+      '普通模式的开局与每轮叙事支持逐字显示；多智能体的旁白、角色与路人发言同样逐字显示，导演调度、玩家选项生成等原本不发送的内容不会被输出',
+      '流式请求失败时自动回退普通生成，不影响剧情推进；输出被截断仍走原有拆分恢复流程',
+      'Android 端使用原生 SSE 通道逐字读取，Web/PWA 使用浏览器流式读取；需要所用模型服务支持流式输出',
+    ],
+  },
   {
     version: '2.2.0',
     date: '2026-11-25',
