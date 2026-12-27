@@ -20,6 +20,7 @@ export async function compressDualEntries(
   worldId: string,
   titles: Set<string>,
   config: APIConfig,
+  shouldAbort?: () => boolean,
 ): Promise<void> {
   const st = useSettingsStore()
   const threshold = st.loreMemoryThreshold
@@ -81,6 +82,7 @@ export async function compressDualEntries(
 
       const fresh = useWorldStore().currentWorld
       if (!fresh || fresh.id !== worldId) return
+      if (shouldAbort?.()) return
       const book = (fresh.lorebook ?? []).map((x) => (x.id === entry.id ? { ...x, ...patch } : x))
       await useWorldStore().updateWorld(worldId, { lorebook: book })
     } catch (err) {

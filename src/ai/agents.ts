@@ -84,7 +84,7 @@ const DIRECTOR_SYSTEM = `你是文字冒险游戏的调度器。你的唯一职�
 规则：
 1. 只能从【在场者】中选择一个 id；也可以选 "__narrator__"（让旁白描述环境或推进场景）、"__crowd__"（让未在场的次要人物出声）。
 2. 优先选择：刚被点名的人、刚获得新信息的人、与上一条消息有直接冲突或利益关系的人、状态上最可能开口的人、最久没开口的人。
-3. 不要连续选择同一个发言者（除非剧情强需要）。
+3. 不要连续选择同一个发言者（除非剧情强需要）；"__crowd__" 除外：连续两次路人可以是两个不同的人物，只要 focus 不同就合理。
 4. 在场者一律平等看待：不要因为某人是"主角"就优先，也不要刻意回避；谁最该反应就选谁。
 5. presence 可选：如果最近的消息表明有人进入/离开了场景，返回修正后的完整在场 id 列表；不确定就省略。
 6. 进入战斗时：返回 "__narrator__" 并置 combatStart: true，让旁白叙述开场并建立回合序。
@@ -237,7 +237,9 @@ ${input.recent || '（暂无）'}
 【你知道的设定】
 ${input.lore || '（无）'}
 
-【当前时间】${input.clockText}${offline}${input.extra ? `\n\n${input.extra}` : ''}`
+【当前时间】${input.clockText}${offline}${input.extra ? `\n\n${input.extra}` : ''}
+
+请先以角色身份完成 speech，再切到记录视角输出 stance、memoryAppend、memoryRemove 与 timeAdvance。`
 
   const data = await askJson(NPC_SYSTEM, user, config, 'speech', onSpeechDelta)
   return {
@@ -467,6 +469,204 @@ ${input.presence.map((p) => `${p.name}（${p.id}）`).join('、') || '（无）'
       data.patchSave && typeof data.patchSave === 'object' && !Array.isArray(data.patchSave)
         ? (data.patchSave as Record<string, unknown>)
         : undefined,
+  }
+}
+
+// ===== 改写调用：消息文本已定稿，只按新文本同步对应存储，不生成新台词 =====
+// 常规调用（上面各 generate*）是"根据记忆上下文沉浸式扮演并产出新消息"；
+// 改写调用是"消息已确定，校正该角色负责的存储层"，不接流式、不调导演。
+export interface MaRewriteInput {
+  worldName: string
+  clockText: string
+  oldText: string
+  newText: string
+  sceneState: string
+  sceneAsOfSeq: number
+  recent: string
+  lore: string
+  secrets?: Secret[]
+  expiredSecrets?: Secret[]
+  presence?: Array<{ id: string; name: string }>
+  extra?: string
+}
+
+export interface MaNarratorRewriteResult extends Omit<NarratorResult, 'narration'> {}
+
+export interface MaActorRewriteResult {
+  memoryAppend: string[]
+  memoryRemove: string[]
+  stance: string
+}
+
+const MA_NARRATOR_REWRITE_SYSTEM = `玩家改写了你此前输出的一条旁白。你不需要再写任何叙事，只需以旁白身份，按改写后的定稿内容校正你负责的世界存储。
+
+铁律：
+1. 不输出 narration（叙事正文已定稿，禁止改写或补充）。
+2. 以【改写后文本】为准，撤销【改写前文本】带来的世界事实、世界书、存档与伏笔变更，只按新文本重新推导本条消息应有的变更。未提及的内容保持原样。
+3. sceneState 只写世界事实（地点、时间、天气、在场者、威胁或事件），不写角色心理。
+4. loreUpdates 用于长期设定：新设定用 title+content；已有条目用 appendContent/removeLines 增量；人物条目用 personaAppend/memoryAppend。涉及秘密的条目必须标 access：{"mode":"secret"} / {"mode":"knownBy","who":["charId"]} / {"mode":"public"}；揭示给某角色用 revealTo:["charId"]。玩家的 id 恒为 "__player__"。
+5. 对【已过期伏笔】必须逐条处置（status 填 "fired" 或 "expired"）；重要的事同时写进 loreUpdates。
+6. patchSave 只写因世界事件导致的变化（时间 worldTime、位置、伤势、物品得失、在场人物），未变化就省略。
+7. 战斗：仅在改写后文本确实开启/结束战斗时给出 combat.order 或 combat.end；不要凭空改变回合序。
+
+${JSON_RULE}
+
+{
+  "sceneState": "更新后的世界事实（无变化可省略）",
+  "eventType": "对话 | 对峙 | 战斗 | 探索 | 过场（可选）",
+  "patchSave": { "worldTime": "第3天·傍晚" },
+  "loreUpdates": [
+    { "title": "已有的条目", "appendContent": "新变化" },
+    { "title": "新建的事件记录", "content": "第5天：旧城门失火，无人伤亡。", "tags": ["事件"] }
+  ],
+  "secretUpdates": [{ "id": "s1", "status": "fired" }],
+  "newSecrets": [{ "text": "……", "trigger": "……", "expiresAtDay": 18 }],
+  "combat": { "order": ["charId1", "charId2"] },
+  "timeAdvance": { "minutes": 30 },
+  "presence": ["在场 charId，可选"]
+}`
+
+const MA_ACTOR_REWRITE_SYSTEM = `玩家改写了你此前输出的一条发言。你不需要再输出任何台词，只需以这个角色的身份，按改写后的定稿发言校正你自己的记忆与状态。
+
+铁律：
+1. 不输出 speech（台词已定稿，禁止改写或补充），也不替其他人更新任何设定、世界书或存档。
+2. 以【改写后文本】为准，撤销【改写前文本】给你留下的记忆与状态变化，只按新文本重新推导你该记下什么。未提及的内容保持原样。
+3. 记忆只记"你亲历或亲眼所见"的事，一条一行，以时间开头（如"第3天·傍晚：他答应帮我找弟弟"），不要重复已有记忆。
+4. 若旧记忆已不成立（人死了、约定作废），用 memoryRemove 给出该行的关键词删除。
+5. stance 更新为你此刻的状态（一句话：在做什么、在意什么、心情如何），不要写"对某人的态度"。
+6. 你只知道给你的信息，不得使用不可能知道的情报；不必为改写本身写任何解释性记忆。
+
+${JSON_RULE}
+
+{
+  "stance": "此刻状态一句话（无变化可省略）",
+  "memoryAppend": ["第3天·傍晚：……"],
+  "memoryRemove": ["已作废的旧记忆关键词"]
+}`
+
+// 旁白改写：返回共享层存储增量（不含 narration）
+export async function generateMaNarratorRewrite(
+  input: MaRewriteInput,
+  config: APIConfig,
+): Promise<MaNarratorRewriteResult> {
+  const secretText = (input.secrets ?? []).length
+    ? (input.secrets ?? [])
+        .map((s) => `- [${s.id}] ${s.text}${s.trigger ? `｜触发条件：${s.trigger}` : ''}${s.expiresAtDay ? `｜第 ${s.expiresAtDay} 天后过期` : ''}`)
+        .join('\n')
+    : '（无）'
+  const expiredText = (input.expiredSecrets ?? []).length
+    ? (input.expiredSecrets ?? []).map((s) => `- [${s.id}] ${s.text}`).join('\n')
+    : '（无）'
+  const user = `【世界】${input.worldName}
+【当前时间】${input.clockText}
+【当前场景】（截至第 ${input.sceneAsOfSeq} 条消息）
+${input.sceneState || '（暂无）'}
+
+【改写前文本】
+${input.oldText}
+
+【改写后文本（以此为准）】
+${input.newText}
+
+【改写前已发生的事】（按时间顺序）
+${input.recent || '（暂无）'}
+
+【世界设定】
+${input.lore || '（无）'}
+
+【伏笔与秘密】（处置后即从列表移除）
+${secretText}
+
+【已过期伏笔】（必须逐条处置）
+${expiredText}
+
+【当前在场的角色】
+${(input.presence ?? []).map((p) => `${p.name}（${p.id}）`).join('、') || '（无）'}${input.extra ? `\n\n${input.extra}` : ''}`
+
+  const data = await askJson(MA_NARRATOR_REWRITE_SYSTEM, user, config)
+  const secretUpdates: Array<{ id: string; status: 'fired' | 'expired' }> = Array.isArray(data.secretUpdates)
+    ? data.secretUpdates
+        .map((x: any) => ({
+          id: str(x?.id),
+          status: (x?.status === 'expired' ? 'expired' : 'fired') as 'fired' | 'expired',
+        }))
+        .filter((x: any) => x.id)
+    : []
+  const newSecrets = Array.isArray(data.newSecrets)
+    ? data.newSecrets
+        .map((x: any) => ({
+          text: str(x?.text),
+          trigger: str(x?.trigger) || undefined,
+          expiresAtDay: x?.expiresAtDay !== undefined ? intOr(x.expiresAtDay, 0) || undefined : undefined,
+        }))
+        .filter((x: any) => x.text)
+    : []
+  const combatRaw = data.combat as Record<string, any> | undefined
+  const combat =
+    combatRaw && typeof combatRaw === 'object'
+      ? {
+          order: strList(combatRaw.order).length > 0 ? strList(combatRaw.order) : undefined,
+          end: combatRaw.end === true ? true : undefined,
+        }
+      : undefined
+  return {
+    sceneState: str(data.sceneState),
+    eventType: str(data.eventType) || undefined,
+    loreUpdates: Array.isArray(data.loreUpdates) ? (data.loreUpdates as LoreEntry[]) : [],
+    secretUpdates,
+    newSecrets,
+    combat,
+    timeAdvanceMinutes: intOr((data.timeAdvance as any)?.minutes, 0),
+    presence: strList(data.presence).length > 0 ? strList(data.presence) : undefined,
+    patchSave:
+      data.patchSave && typeof data.patchSave === 'object' && !Array.isArray(data.patchSave)
+        ? (data.patchSave as Record<string, unknown>)
+        : undefined,
+  }
+}
+
+// 角色改写：只返回该角色自己的记忆与状态增量（不含 speech）
+export async function generateMaActorRewrite(
+  input: MaRewriteInput & { name: string; publicPersona: string; privatePersona: string; memorySummary: string; memory: string; stance: string },
+  config: APIConfig,
+): Promise<MaActorRewriteResult> {
+  const user = `【世界】${input.worldName}
+【你是谁】${input.name}
+【公开身份】
+${input.publicPersona || '（无）'}
+
+【你的私密设定】
+${input.privatePersona || '（无）'}
+
+【你的记忆·更早的摘要】
+${input.memorySummary || '（无）'}
+
+【你的记忆·最近经历】
+${input.memory || '（暂无）'}
+
+【你此刻的状态】${input.stance || '（未记录）'}
+
+【当前时间】${input.clockText}
+【当前场景】（截至第 ${input.sceneAsOfSeq} 条消息）
+${input.sceneState || '（暂无）'}
+
+【改写前文本】
+${input.oldText}
+
+【改写后文本（以此为准）】
+${input.newText}
+
+【改写前你能感知到的事】（按时间顺序）
+${input.recent || '（暂无）'}
+
+【你知道的设定】
+${input.lore || '（无）'}${input.extra ? `\n\n${input.extra}` : ''}`
+
+  const data = await askJson(MA_ACTOR_REWRITE_SYSTEM, user, config)
+  return {
+    stance: str(data.stance),
+    memoryAppend: strList(data.memoryAppend),
+    memoryRemove: strList(data.memoryRemove),
   }
 }
 

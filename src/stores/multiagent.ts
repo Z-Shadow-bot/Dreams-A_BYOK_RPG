@@ -9,18 +9,25 @@ import {
   listMessages,
   putMessage,
   replaceMessages,
+  listMaSnapshots,
+  putMaSnapshot,
+  deleteMaSnapshotsFrom,
+  clearMaSnapshots,
 } from '@/db'
 import { createId, NARRATOR_ID, PLAYER_ID, CROWD_ID } from '@/types'
-import type { MaState, AgentState, StoryMessage, World, LoreEntry, Secret } from '@/types'
+import type { MaState, AgentState, StoryMessage, World, LoreEntry, Secret, SaveData, MaMessageSnapshot } from '@/types'
 import {
   generateDirector,
   generateNpcSpeech,
   generatePlayerOptions,
   generateNarration,
   generateCrowd,
+  generateMaNarratorRewrite,
+  generateMaActorRewrite,
   compressAgentMemory,
   compressAgentPersona,
 } from '@/ai/agents'
+import type { NarratorResult } from '@/ai/agents'
 import { buildLoreInjection, buildMaNarratorRules, buildMaActorDetailRule } from '@/ai/prompts'
 import { normalizeLorebook } from '@/ai/service'
 import { mergeLoreUpdates } from '@/utils/lore'
@@ -31,6 +38,11 @@ import { useWorldStore } from './world'
 import { useSettingsStore } from './settings'
 
 const DAY_MINUTES = 1440
+
+// 深拷贝为纯 JSON：剥离 Pinia/Vue 的 reactive Proxy，避免 IndexedDB structured clone 报错
+function clone<T>(v: T): T {
+  return JSON.parse(JSON.stringify(v)) as T
+}
 
 // 世界时钟 → 展示文本（仅多智能体模式使用，普通模式仍用 SaveData.worldTime）
 export function clockText(day: number, minute: number): string {
@@ -102,6 +114,11 @@ export const useMaStore = defineStore('multiagent', {
     beatsDone: 0,
     beatsTotal: 0,
     pendingOnce: '', // 本次提交的一次性指令指示（跳过/换场/回顾），用完即清
+    // ===== 按消息快照（长按回退/改写）=====
+    snapshots: [] as MaMessageSnapshot[], // 仅为当前轮的消息保存「写入前」快照
+    turnId: '', // 当前轮次标识（新一轮开始清空旧快照）
+    maEpoch: 0, // 回退/改写恢复时递增，作废旧异步写回
+    snapshotSave: undefined as SaveData | undefined, // 视图层同步的最新存档，供拍快照用
   }),
   getters: {
     isActive(state): boolean {
@@ -155,6 +172,8 @@ export const useMaStore = defineStore('multiagent', {
         this.ma = ma
         this.agents = await listAgents(worldId)
         this.messages = await listMessages(worldId)
+        this.snapshots = await listMaSnapshots(worldId)
+        this.turnId = this.snapshots[0]?.turnId ?? ''
         await this.ensureSystemAgents()
         // 条目改名后让 agent.name 跟随（世界书是名字的唯一来源）
         const world = useWorldStore().currentWorld
@@ -298,6 +317,313 @@ export const useMaStore = defineStore('multiagent', {
       this.messages = await listMessages(this.worldId)
     },
 
+    // ===== 按消息快照（长按回退/改写）=====
+    // 视图层在新一轮开始前调用：清空上一轮的快照，同步当前存档基线
+    async beginTurn(save?: SaveData) {
+      const worldId = this.worldId
+      if (worldId) await clearMaSnapshots(worldId)
+      this.snapshots = []
+      this.turnId = createId()
+      this.snapshotSave = save ? clone(save) : undefined
+    },
+
+    // 每拍应用 patchSave 后由视图层同步最新存档，保证后续快照的 save 不滞后
+    setSnapshotSave(save?: SaveData) {
+      this.snapshotSave = save ? clone(save) : undefined
+    },
+
+    // 改写结束后补一次 patchSave 时，用最新存档刷新末尾快照（= 改写后的消息之前）
+    async refreshLastSnapshotSave() {
+      const last = this.snapshots[this.snapshots.length - 1]
+      if (!last || !this.snapshotSave) return
+      const updated: MaMessageSnapshot = { ...last, save: clone(this.snapshotSave) }
+      await putMaSnapshot(updated)
+      this.snapshots[this.snapshots.length - 1] = updated
+    },
+
+    async clearSnapshots(worldId?: string) {
+      const wid = worldId ?? this.worldId
+      if (wid) await clearMaSnapshots(wid)
+      if (!worldId || worldId === this.worldId) this.snapshots = []
+    },
+
+    // 在每条消息写入前的第一个写操作之前拍快照
+    async captureMessageSnapshot() {
+      const worldId = this.worldId
+      const ma = this.ma
+      if (!worldId || !ma) return
+      const world = useWorldStore().currentWorld
+      if (!this.turnId) this.turnId = createId()
+      const snap: MaMessageSnapshot = {
+        id: createId(),
+        worldId,
+        turnId: this.turnId,
+        seq: this.getNextSeq(),
+        ma: clone(ma),
+        agents: clone(this.agents),
+        lorebook: world && Array.isArray(world.lorebook) ? clone(world.lorebook) : undefined,
+        save: this.snapshotSave ? clone(this.snapshotSave) : undefined,
+        createdAt: Date.now(),
+      }
+      await putMaSnapshot(snap)
+      this.snapshots.push(snap)
+      this.snapshots.sort((a, b) => a.seq - b.seq)
+    },
+
+    // 恢复某个快照对应的完整状态；返回该快照的存档供视图层恢复 adventure.currentSave
+    async applySnapshot(snap: MaMessageSnapshot, keep: StoryMessage[]): Promise<SaveData | undefined> {
+      const worldId = this.worldId
+      if (!worldId) return undefined
+      this.maEpoch += 1 // 作废在途的异步压缩等写回
+      if (snap.lorebook !== undefined) {
+        await useWorldStore().updateWorld(worldId, { lorebook: clone(snap.lorebook) })
+      }
+      await this.restoreSnapshot(worldId, clone(snap.ma), clone(snap.agents), clone(keep))
+      this.snapshotSave = snap.save ? clone(snap.save) : undefined
+      return snap.save ? clone(snap.save) : undefined
+    },
+
+    // 回退到「消息 seq 之后」（即下一条消息之前的快照 seq+1）
+    async rollbackToSnapshot(seq: number): Promise<SaveData | undefined> {
+      const snap = this.snapshots.find((s) => s.seq === seq)
+      if (!snap || !this.worldId) return undefined
+      const keep = this.messages.filter((m) => m.seq < seq)
+      const save = await this.applySnapshot(snap, keep)
+      await deleteMaSnapshotsFrom(this.worldId, seq)
+      this.snapshots = this.snapshots.filter((s) => s.seq < seq)
+      return save
+    },
+
+    // 改写消息 seq：恢复到该消息之前 → 一次改写调用同步存储 → 以原 seq 写入新文本
+    // onRestoreSave：由视图层在调用 AI 前先把存档恢复到快照基线（避免 store 间循环依赖）
+    async rewriteMessage(
+      seq: number,
+      newText: string,
+      onRestoreSave?: (save?: SaveData) => Promise<void>,
+    ): Promise<{ ok: boolean; save?: SaveData }> {
+      const snap = this.snapshots.find((s) => s.seq === seq)
+      const msg = this.messages.find((m) => m.seq === seq)
+      const worldId = this.worldId
+      const world = useWorldStore().currentWorld
+      if (!snap || !msg || !worldId || !world) return { ok: false }
+      const trimmed = newText.trim()
+      if (!trimmed) return { ok: false }
+      this.turnLoading = true
+      this.error = null
+      try {
+        // 1. 回退到该消息之前，裁掉失效快照
+        const save = await this.applySnapshot(snap, this.messages.filter((m) => m.seq < seq))
+        await onRestoreSave?.(save)
+        await deleteMaSnapshotsFrom(worldId, seq)
+        this.snapshots = this.snapshots.filter((s) => s.seq < seq)
+        await this.captureMessageSnapshot() // 改写前的状态（seq）
+
+        // 2. 按消息类型做一次改写调用（路人与玩家输入无需调用 AI）
+        const ma = this.ma
+        const st = useSettingsStore()
+        const clockTextNow = ma ? clockText(ma.clockDay, ma.clockMinute) : ''
+        const base = {
+          worldName: world.name,
+          clockText: clockTextNow,
+          oldText: msg.text,
+          newText: trimmed,
+          sceneState: ma?.sceneState ?? '',
+          sceneAsOfSeq: ma?.sceneAsOfSeq ?? 0,
+          recent: '',
+          lore: '',
+        }
+        let narratorRes: Omit<NarratorResult, 'narration'> | null = null
+        let actorRes: { memoryAppend: string[]; memoryRemove: string[]; stance: string } | null = null
+        let expired: Secret[] = []
+        if (msg.speakerId === NARRATOR_ID) {
+          expired = (ma?.secrets ?? []).filter(
+            (s) => s.status === 'pending' && s.expiresAtDay !== undefined && (ma?.clockDay ?? 1) > s.expiresAtDay,
+          )
+          narratorRes = await generateMaNarratorRewrite(
+            {
+              ...base,
+              lore: this.loreFor(NARRATOR_ID, ''),
+              recent: this.recentText(12),
+              secrets: ma?.secrets ?? [],
+              expiredSecrets: expired,
+              presence: [
+                ...(ma?.presence ?? []).map((id) => ({ id, name: this.agents.find((a) => a.charId === id)?.name ?? id })),
+                { id: PLAYER_ID, name: this.player?.name ?? '你' },
+              ],
+              extra:
+                [
+                  buildMaNarratorRules(
+                    { eventFrequency: st.eventFrequency, difficulty: st.difficulty, narrativeDetail: st.narrativeDetail },
+                    st.narrativeSpeed,
+                  ),
+                  bannedPrompt(ma?.bannedEvents ?? []),
+                ]
+                  .filter((x) => !!x)
+                  .join('\n\n') || undefined,
+            },
+            st.config,
+          )
+        } else if (msg.speakerId !== CROWD_ID && msg.speakerId !== PLAYER_ID) {
+          const agent = this.agents.find((a) => a.charId === msg.speakerId)
+          const entry = (world.lorebook ?? []).find((e) => e.id === msg.speakerId)
+          if (agent) {
+            actorRes = await generateMaActorRewrite(
+              {
+                ...base,
+                recent: this.recentText(14, msg.speakerId),
+                lore: this.loreFor(msg.speakerId, this.recentText(6, msg.speakerId)),
+                name: agent.name,
+                publicPersona: (entry?.persona ?? entry?.content ?? '').trim(),
+                privatePersona: agent.privatePersona,
+                memorySummary: agent.memorySummary ?? '',
+                memory: agent.memory,
+                stance: agent.stance ?? '',
+                extra: bannedPrompt(ma?.bannedEvents ?? []),
+              },
+              st.config,
+            )
+          }
+        }
+
+        // 3. 以原 seq 写入改写后的消息（knows 沿用原值）
+        const newMsg = await this.appendMessage({
+          worldId,
+          speakerId: msg.speakerId,
+          speakerName: msg.speakerName,
+          text: trimmed,
+          knows: msg.knows,
+          appliedTo: [],
+          meta: msg.meta,
+          edited: true,
+          turnId: this.turnId,
+          seq,
+        })
+
+        // 4. 同步该消息负责的存储层
+        if (narratorRes) {
+          await this.applyNarratorEffects(narratorRes, world, expired, newMsg.seq)
+        } else if (actorRes) {
+          await this.applyActorMemory(
+            msg.speakerId,
+            actorRes.memoryRemove,
+            actorRes.memoryAppend,
+            actorRes.stance,
+          )
+        } else if (msg.speakerId === CROWD_ID) {
+          // 路人消息流是它唯一影响下文的记录：只改文本，同步 lastSpeakerId 即可
+          if (this.ma) this.ma.lastSpeakerId = CROWD_ID
+        } else if (msg.speakerId === PLAYER_ID) {
+          this.replayPlayerInputEffects()
+        }
+        if (this.ma) await this.persistMa()
+        await this.captureMessageSnapshot() // 改写后消息之前（seq+1）
+        return { ok: true, save }
+      } catch (e) {
+        this.error = errorMessage(e, useSettingsStore().devMode)
+        return { ok: false }
+      } finally {
+        this.turnLoading = false
+      }
+    },
+
+    // 复现玩家输入消息带来的本地副作用（时钟、发言者、战斗序）
+    replayPlayerInputEffects() {
+      const ma = this.ma
+      if (!ma) return
+      this.advanceClockLocal(2)
+      ma.lastSpeakerId = PLAYER_ID
+      const c0 = ma.combat
+      if (c0?.active && c0.order[c0.index] === PLAYER_ID) {
+        c0.index += 1
+        if (c0.index >= c0.order.length) {
+          c0.index = 0
+          c0.round += 1
+        }
+      }
+    },
+
+    // NPC / 玩家角色的记忆增量写回（常规调用与改写调用共用）
+    async applyActorMemory(charId: string, memoryRemove: string[], memoryAppend: string[], stance?: string) {
+      const agent = this.agents.find((a) => a.charId === charId)
+      const ma = this.ma
+      if (!agent || !ma) return
+      let memory = agent.memory
+      const removes = memoryRemove.filter((x) => !!x.trim())
+      if (removes.length > 0) {
+        memory = memory
+          .split('\n')
+          .filter((line) => !line.trim() || !removes.some((r) => line.includes(r)))
+          .join('\n')
+      }
+      for (const item of memoryAppend) {
+        if (!item.trim()) continue
+        if (memory.includes(item.trim())) continue
+        memory = memory ? `${memory}\n${item.trim()}` : item.trim()
+      }
+      await this.updateAgent(charId, {
+        memory,
+        lastSeenDay: ma.clockDay,
+        present: true,
+        ...(stance ? { stance } : {}),
+      })
+    },
+
+    // 旁白存储效果写回（常规调用与改写调用共用）
+    async applyNarratorEffects(res: Omit<NarratorResult, 'narration'>, world: World, expired: Secret[], narrationSeq?: number) {
+      const ma = this.ma
+      if (!ma) return
+      const st = useSettingsStore()
+      const epoch = this.maEpoch
+      if (narrationSeq !== undefined) ma.sceneAsOfSeq = narrationSeq
+      if (res.sceneState) ma.sceneState = res.sceneState
+      if (res.eventType) ma.eventType = res.eventType
+      // 清理请求已随本轮下发，无论模型是否全部照做都不再重复下发
+      if ((ma.pendingPurge?.length ?? 0) > 0) ma.pendingPurge = []
+      this.pendingOnce = ''
+      // 旁白是世界书更新的唯一写入者：合并 loreUpdates（含 access / revealTo）
+      if (res.loreUpdates && res.loreUpdates.length > 0) {
+        const updates = normalizeLorebook(res.loreUpdates)
+        if (updates.length > 0) {
+          const book = Array.isArray(world.lorebook) ? world.lorebook : []
+          const merged = mergeLoreUpdates(book, updates)
+          if (merged) {
+            await useWorldStore().updateWorld(world.id, { lorebook: merged })
+            const titles = new Set(updates.map((u) => (u.title ?? '').trim()).filter(Boolean))
+            void compressDualEntries(world.id, titles, st.config, () => this.maEpoch !== epoch).catch(() => {})
+          }
+        }
+      }
+      // 伏笔处置即移除（重要的事已由旁白写进 loreUpdates）；过期的若旁白没处置也一并移除
+      const handled = new Set<string>(res.secretUpdates.map((u) => u.id))
+      for (const s of expired) handled.add(s.id)
+      if (handled.size > 0) ma.secrets = ma.secrets.filter((s) => !handled.has(s.id))
+      for (const n of res.newSecrets) {
+        const sec: Secret = {
+          id: createId(),
+          text: n.text,
+          trigger: n.trigger,
+          expiresAtDay: n.expiresAtDay,
+          status: 'pending',
+        }
+        ma.secrets.push(sec)
+      }
+      if (res.combat?.order && res.combat.order.length > 0) {
+        const known = new Set(this.agents.map((a) => a.charId))
+        const order = res.combat.order.filter((id) => known.has(id))
+        if (order.length > 0) ma.combat = { active: true, round: 1, order, index: 0 }
+      }
+      if (res.combat?.end) ma.combat = undefined
+      if (res.presence && res.presence.length > 0) {
+        ma.presence = res.presence.filter((id) => id !== PLAYER_ID && id !== NARRATOR_ID && id !== CROWD_ID)
+      }
+      if (res.patchSave && Object.keys(res.patchSave).length > 0) {
+        ma.pendingSavePatch = { ...(ma.pendingSavePatch ?? {}), ...res.patchSave }
+      }
+      this.advanceClockLocal(res.timeAdvanceMinutes)
+      ma.narratorIdle = 0
+      await this.persistMa()
+    },
+
     // ===== 并发安全的写回（异步压缩/摘要必须带 baseRev）=====
     async safeWriteAgent(
       charId: string,
@@ -315,7 +641,7 @@ export const useMaStore = defineStore('multiagent', {
       return true
     },
 
-    // 记忆/设定超阈值时压缩（异步、带 rev 校验；失败静默）
+    // 记忆/设定超阈值时压缩（异步、带 rev 与 epoch 校验；失败静默）
     async compressAgentIfNeeded(charId: string): Promise<void> {
       const world = useWorldStore().currentWorld
       const st = useSettingsStore()
@@ -324,6 +650,7 @@ export const useMaStore = defineStore('multiagent', {
       // 世界已切换（异步压缩在途）：丢弃，避免用错世界名或写错世界
       if (world.id !== agent.worldId) return
       if (agent.charId === NARRATOR_ID || agent.charId === CROWD_ID) return
+      const epoch = this.maEpoch
 
       // 1) 记忆压缩：保留近期原文，更早内容并入摘要
       const memThreshold = st.maMemoryThreshold
@@ -346,7 +673,7 @@ export const useMaStore = defineStore('multiagent', {
           const persona = res.promote.trim()
             ? [agent.privatePersona, res.promote.trim()].filter((x) => !!x).join('\n')
             : agent.privatePersona
-          if (kept.length < agent.memory.length) {
+          if (kept.length < agent.memory.length && this.maEpoch === epoch) {
             await this.safeWriteAgent(charId, baseRev, {
               memory: kept,
               memorySummary: summary,
@@ -365,7 +692,7 @@ export const useMaStore = defineStore('multiagent', {
       const baseRev = fresh.rev
       try {
         const compressed = await compressAgentPersona(world.name, fresh.name, fresh.privatePersona, st.config)
-        if (compressed && compressed.length < fresh.privatePersona.length) {
+        if (compressed && compressed.length < fresh.privatePersona.length && this.maEpoch === epoch) {
           await this.safeWriteAgent(charId, baseRev, { privatePersona: compressed })
         }
       } catch (err) {
@@ -392,15 +719,26 @@ export const useMaStore = defineStore('multiagent', {
       ma.clockDay = d
     },
 
-    // 最近消息的机械拼接（不依赖 AI，永远最新）
+    // 最近消息的机械拼接（不依赖 AI，永远最新）；给角色视角标注「点名 / 低声限定受众」
     recentText(limit = 14, viewer?: string): string {
       const list = this.messages
         .filter((m) => !viewer || m.knows.includes(viewer) || m.speakerId === viewer)
         .slice(-limit)
+      const viewerName = viewer ? (this.agents.find((a) => a.charId === viewer)?.name ?? '') : ''
+      const fullAudience = new Set([PLAYER_ID, ...(this.ma?.presence ?? [])])
       return list
         .map((m) => {
           const t = m.meta ? `[第${m.meta.day}天]` : ''
-          return `${t}${m.speakerName}：${m.text}`
+          const tags: string[] = []
+          if (viewer && m.speakerId !== viewer) {
+            // knows 小于当前在场集合（且不含旁白/观众以外的角色）＝只对部分人说的悄悄话
+            if (m.knows.length < fullAudience.size && m.knows.some((id) => fullAudience.has(id))) {
+              tags.push('压低声音，只让部分人听见')
+            }
+            if (viewerName && m.text.includes(viewerName)) tags.push('点名了你')
+          }
+          const tag = tags.length ? `（${tags.join('；')}）` : ''
+          return `${t}${m.speakerName}${tag}：${m.text}`
         })
         .join('\n')
     },
@@ -572,7 +910,11 @@ export const useMaStore = defineStore('multiagent', {
             recent: this.recentText(12),
             roster,
             offstage: this.offstageActors(world),
-            lastSpeakerName: this.agents.find((a) => a.charId === ma.lastSpeakerId)?.name ?? '',
+            // 路人不在 agents 名册里：从最后一条消息取称呼，方便导演判断是否换人
+            lastSpeakerName:
+              ma.lastSpeakerId === CROWD_ID
+                ? [...this.messages].reverse().find((m) => m.speakerId === CROWD_ID)?.speakerName ?? ''
+                : this.agents.find((a) => a.charId === ma.lastSpeakerId)?.name ?? '',
             combat,
           },
           config,
@@ -629,7 +971,8 @@ export const useMaStore = defineStore('multiagent', {
 
       const res = await this.askDirector(world, config)
       // 兜底：模型可能忽略"不要连选"的规则，刚说完的人不该立刻再说（玩家也不例外）
-      if (res.next && res.next === ma.lastSpeakerId) {
+      // 路人不适用：连续两次 __crowd__ 完全可能是两位不同的路人（focus 不同）
+      if (res.next && res.next !== CROWD_ID && res.next === ma.lastSpeakerId) {
         const alt = this.rankCandidates().find((r) => r.id !== ma.lastSpeakerId)
         if (alt) return { ...res, next: alt.id }
         return { ...res, next: NARRATOR_ID }
@@ -679,7 +1022,9 @@ export const useMaStore = defineStore('multiagent', {
         (delta) => this.onStreamMessage({ speakerId: NARRATOR_ID, speakerName: '旁白', delta }),
       )
 
+      let narrationSeq: number | undefined
       if (res.narration) {
+        await this.captureMessageSnapshot()
         const msg = await this.appendMessage({
           worldId: world.id,
           speakerId: NARRATOR_ID,
@@ -688,63 +1033,13 @@ export const useMaStore = defineStore('multiagent', {
           knows: [...new Set([PLAYER_ID, ...ma.presence])],
           appliedTo: [],
           meta: { day: ma.clockDay, minute: ma.clockMinute },
+          turnId: this.turnId,
         })
-        ma.sceneAsOfSeq = msg.seq
+        narrationSeq = msg.seq
         ma.lastSpeakerId = NARRATOR_ID
       }
       this.streamBubble = null
-      if (res.sceneState) ma.sceneState = res.sceneState
-      if (res.eventType) ma.eventType = res.eventType
-      // 清理请求已随本轮下发，无论模型是否全部照做都不再重复下发（避免每拍都带清理指令）
-      if ((ma.pendingPurge?.length ?? 0) > 0) ma.pendingPurge = []
-      this.pendingOnce = ''
-      // 旁白是世界书更新的唯一写入者：合并 loreUpdates（含 access / revealTo）
-      if (res.loreUpdates && res.loreUpdates.length > 0) {
-        const updates = normalizeLorebook(res.loreUpdates)
-        if (updates.length > 0) {
-          const book = Array.isArray(world.lorebook) ? world.lorebook : []
-          const merged = mergeLoreUpdates(book, updates)
-          if (merged) {
-            await useWorldStore().updateWorld(world.id, { lorebook: merged })
-            // 双字段条目的记忆/事件压缩（异步，不阻塞本拍）
-            const titles = new Set(updates.map((u) => (u.title ?? '').trim()).filter(Boolean))
-            void compressDualEntries(world.id, titles, st.config).catch(() => {})
-          }
-        }
-      }
-      // 伏笔处置即移除（重要的事已由旁白写进 loreUpdates）；过期的若旁白没处置也一并移除，避免无限触发心跳
-      const handled = new Set<string>(res.secretUpdates.map((u) => u.id))
-      for (const s of expired) handled.add(s.id)
-      if (handled.size > 0) ma.secrets = ma.secrets.filter((s) => !handled.has(s.id))
-      for (const n of res.newSecrets) {
-        const sec: Secret = {
-          id: createId(),
-          text: n.text,
-          trigger: n.trigger,
-          expiresAtDay: n.expiresAtDay,
-          status: 'pending',
-        }
-        ma.secrets.push(sec)
-      }
-      // 战斗：旁白开场时建立回合序；旁白也可宣告结束
-      if (res.combat?.order && res.combat.order.length > 0) {
-        // 只接受本世界里已分配的角色，避免模型编造 id 导致回合卡在不存在的人身上
-        const known = new Set(this.agents.map((a) => a.charId))
-        const order = res.combat.order.filter((id) => known.has(id))
-        if (order.length > 0) ma.combat = { active: true, round: 1, order, index: 0 }
-      }
-      if (res.combat?.end) ma.combat = undefined
-      if (res.presence && res.presence.length > 0) {
-        // presence 只表示"在场 NPC"：过滤掉旁白与玩家（旁白上下文里包含玩家 id，模型可能原样回传）
-        ma.presence = res.presence.filter((id) => id !== PLAYER_ID && id !== NARRATOR_ID && id !== CROWD_ID)
-      }
-      // 存档变更由视图层应用（避免 store 间循环依赖）；多拍之间浅合并，保留最后一次的值
-      if (res.patchSave && Object.keys(res.patchSave).length > 0) {
-        ma.pendingSavePatch = { ...(ma.pendingSavePatch ?? {}), ...res.patchSave }
-      }
-      this.advanceClockLocal(res.timeAdvanceMinutes)
-      ma.narratorIdle = 0
-      await this.persistMa()
+      await this.applyNarratorEffects(res, world, expired, narrationSeq)
     },
 
     async runCrowd(world: World, focus?: string) {
@@ -769,6 +1064,7 @@ export const useMaStore = defineStore('multiagent', {
         this.streamBubble = null
         return
       }
+      await this.captureMessageSnapshot()
       await this.appendMessage({
         worldId: world.id,
         speakerId: CROWD_ID,
@@ -777,6 +1073,7 @@ export const useMaStore = defineStore('multiagent', {
         knows: [...new Set([PLAYER_ID, ...ma.presence])],
         appliedTo: [],
         meta: { day: ma.clockDay, minute: ma.clockMinute },
+        turnId: this.turnId,
       })
       this.streamBubble = null
       ma.lastSpeakerId = CROWD_ID
@@ -819,27 +1116,9 @@ export const useMaStore = defineStore('multiagent', {
         return
       }
 
-      // 记忆增量：先删行，再追加
-      let memory = agent.memory
-      if (res.memoryRemove.length > 0) {
-        memory = memory
-          .split('\n')
-          .filter((line) => !line.trim() || !res.memoryRemove.some((r) => line.includes(r)))
-          .join('\n')
-      }
-      for (const item of res.memoryAppend) {
-        if (!item.trim()) continue
-        if (memory.includes(item.trim())) continue
-        memory = memory ? `${memory}\n${item.trim()}` : item.trim()
-      }
-      await this.updateAgent(charId, {
-        memory,
-        lastSeenDay: ma.clockDay,
-        present: true,
-        ...(res.stance ? { stance: res.stance } : {}),
-      })
-
       const audience = res.audience && res.audience.length > 0 ? res.audience : null
+      // 快照须在一切写操作之前拍；记忆写回放到 appendMessage 之后，保证「消息前」状态干净
+      await this.captureMessageSnapshot()
       await this.appendMessage({
         worldId: world.id,
         speakerId: charId,
@@ -848,7 +1127,9 @@ export const useMaStore = defineStore('multiagent', {
         knows: audience ? [...new Set([PLAYER_ID, ...audience])] : [...new Set([PLAYER_ID, ...ma.presence])],
         appliedTo: [],
         meta: { day: ma.clockDay, minute: ma.clockMinute },
+        turnId: this.turnId,
       })
+      await this.applyActorMemory(charId, res.memoryRemove, res.memoryAppend, res.stance)
       this.streamBubble = null
       ma.lastSpeakerId = charId
       this.advanceClockLocal(res.timeAdvanceMinutes)
@@ -905,7 +1186,8 @@ export const useMaStore = defineStore('multiagent', {
     },
 
     // 推进一拍；返回 true 表示已轮到玩家（自动推进应停止）
-    async beat(playerInput?: string): Promise<boolean> {
+    // onAfterMessage：每条消息产生并写回存储后调用（视图层即时应用 patchSave，保证轮内快照不滞后）
+    async beat(playerInput?: string, onAfterMessage?: () => Promise<void>): Promise<boolean> {
       const world = useWorldStore().currentWorld
       const ma = this.ma
       const st = useSettingsStore()
@@ -917,6 +1199,7 @@ export const useMaStore = defineStore('multiagent', {
         // 1. 玩家输入入流
         const text = (playerInput ?? '').trim()
         if (text) {
+          await this.captureMessageSnapshot()
           await this.appendMessage({
             worldId,
             speakerId: PLAYER_ID,
@@ -925,18 +1208,10 @@ export const useMaStore = defineStore('multiagent', {
             knows: this.computeKnows(),
             appliedTo: [],
             meta: { day: ma.clockDay, minute: ma.clockMinute },
+            turnId: this.turnId,
           })
-          this.advanceClockLocal(2)
-          ma.lastSpeakerId = PLAYER_ID
-          // 战斗中轮到玩家时：玩家的这次输入即视为其回合行动，推进回合序
-          const c0 = ma.combat
-          if (c0?.active && c0.order[c0.index] === PLAYER_ID) {
-            c0.index += 1
-            if (c0.index >= c0.order.length) {
-              c0.index = 0
-              c0.round += 1
-            }
-          }
+          this.replayPlayerInputEffects()
+          if (onAfterMessage) await onAfterMessage()
         }
 
         // 2. 先问调度：同时得到下一个发言者、在场修正与战斗指令
@@ -956,6 +1231,7 @@ export const useMaStore = defineStore('multiagent', {
         if (this.needNarrator() || dispatch.next === NARRATOR_ID || dispatch.combatStart) {
           await this.runNarrator(world, { combatStart: dispatch.combatStart === true })
           if (this.worldId !== worldId) return false
+          if (onAfterMessage) await onAfterMessage()
         } else {
           ma.narratorIdle += 1
         }
@@ -963,6 +1239,7 @@ export const useMaStore = defineStore('multiagent', {
         // 5. 执行
         if (dispatch.next === PLAYER_ID) {
           await this.runPlayer(world)
+          if (onAfterMessage) await onAfterMessage()
           this.pendingPlayer = true
           return true
         }
@@ -973,6 +1250,7 @@ export const useMaStore = defineStore('multiagent', {
         } else {
           await this.runNpc(dispatch.next, world)
         }
+        if (onAfterMessage) await onAfterMessage()
 
         // 5. 战斗回合推进（仅当本拍确实是该回合角色行动）
         const c = ma.combat
@@ -1003,7 +1281,8 @@ export const useMaStore = defineStore('multiagent', {
     },
 
     // 玩家发送 / 继续：走一拍后按设置自动推进若干拍
-    async submit(input?: string) {
+    // onBeatDone：每条消息写回后由视图层应用 pendingSavePatch 并同步 sceneValue，保证轮内快照的存档不滞后
+    async submit(input?: string, onBeatDone?: () => Promise<void>) {
       const ma = this.ma
       if (!ma) return
       this.streamBubble = null
@@ -1037,6 +1316,7 @@ export const useMaStore = defineStore('multiagent', {
               this.pendingOnce = ''
               this.turnLoading = false
             }
+            if (onBeatDone) await onBeatDone()
             return
           }
           return
@@ -1047,13 +1327,13 @@ export const useMaStore = defineStore('multiagent', {
       this.beatsTotal = total
       this.beatsDone = 0
 
-      let waiting = await this.beat(text || undefined)
+      let waiting = await this.beat(text || undefined, onBeatDone)
       this.beatsDone = 1
       let left = total - 1
       let emptyStraight = 0
       while (!waiting && left > 0) {
         const before = this.messages.length
-        waiting = await this.beat()
+        waiting = await this.beat(undefined, onBeatDone)
         this.beatsDone += 1
         left -= 1
         // 连续两拍没有任何消息产出时停止，避免空转烧 token
@@ -1112,6 +1392,9 @@ export const useMaStore = defineStore('multiagent', {
       for (const a of existing) await deleteAgent(worldId, a.charId)
       await replaceMessages(worldId, [])
       await deleteMaState(worldId)
+      await clearMaSnapshots(worldId)
+      this.snapshots = []
+      this.turnId = ''
       this.ma = null
       this.agents = []
       this.messages = []
@@ -1127,7 +1410,9 @@ export const useMaStore = defineStore('multiagent', {
       const ma = this.ma
       if (!ma) return
       if (this.messages.length > 0) return // 已有剧情，不重复播种
+      await this.beginTurn(this.snapshotSave)
       if (input.playerInput.trim()) {
+        await this.captureMessageSnapshot()
         await this.appendMessage({
           worldId: input.worldId,
           speakerId: PLAYER_ID,
@@ -1136,9 +1421,11 @@ export const useMaStore = defineStore('multiagent', {
           knows: [PLAYER_ID, ...(ma.presence ?? [])],
           appliedTo: [],
           meta: { day: ma.clockDay, minute: ma.clockMinute },
+          turnId: this.turnId,
         })
       }
       if (input.narration.trim()) {
+        await this.captureMessageSnapshot()
         const msg = await this.appendMessage({
           worldId: input.worldId,
           speakerId: NARRATOR_ID,
@@ -1147,6 +1434,7 @@ export const useMaStore = defineStore('multiagent', {
           knows: [PLAYER_ID, ...(ma.presence ?? [])],
           appliedTo: [],
           meta: { day: ma.clockDay, minute: ma.clockMinute },
+          turnId: this.turnId,
         })
         ma.sceneAsOfSeq = msg.seq
         ma.sceneState = input.narration.trim().slice(0, 1200)

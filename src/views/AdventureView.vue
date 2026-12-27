@@ -12,6 +12,7 @@ import { useSettingsStore } from '@/stores/settings'
 import { useMaStore, clockText } from '@/stores/multiagent'
 import { PLAYER_ID, NARRATOR_ID } from '@/types'
 import MaGuideModal from '@/components/MaGuideModal.vue'
+import AdventureSettings from '@/components/AdventureSettings.vue'
 import { playSceneBgm, playBgmByName, stopBgm, setBgmMuted } from '@/audio/bgm'
 
 const adventure = useAdventureStore()
@@ -28,8 +29,6 @@ const input = computed({
 const enhanceSummarize = ref(true) // 总结优化已有设定
 const enhanceExpand = ref(true) // 补充更多合理设定
 
-const adventureSettingsOpen = ref(false) // 冒险设置折叠栏
-const commandsOpen = ref(false) // 特殊指令折叠栏
 // ===== 多智能体（仅 World.multiAgent === true 时生效）=====
 const ma = useMaStore()
 const isMultiAgent = computed(() => worldStore.currentWorld?.multiAgent === true)
@@ -43,7 +42,7 @@ watch(
 )
 // 玩法说明弹窗：每个多智能体世界「开始冒险」时弹一次（localStorage 本地记忆，不写入剧情/上下文）
 const showMaGuide = ref(false)
-const maGuideKey = () => `dreams_ma_guide_seen_${worldStore.currentWorldId ?? ''}`
+const maGuideKey = () => `dreams_ma_guide_seen_v2_${worldStore.currentWorldId ?? ''}`
 function maTryShowGuide() {
   if (!isMultiAgent.value) return
   const key = maGuideKey()
@@ -51,8 +50,6 @@ function maTryShowGuide() {
   localStorage.setItem(key, '1')
   showMaGuide.value = true
 }
-const maAutoAdvance = computed(() => ma.ma?.autoAdvance ?? settings.maAutoAdvance)
-const maHeartbeat = computed(() => ma.ma?.heartbeatInterval ?? settings.maNarratorHeartbeat)
 // 多智能体模式用消息流判断"是否已开始"，普通模式用页历史
 const hasAnyAdventure = computed(() => (isMultiAgent.value ? ma.messages.length > 0 : adventure.hasAdventure))
 const maClock = computed(() => (ma.ma ? clockText(ma.ma.clockDay, ma.ma.clockMinute) : ''))
@@ -76,34 +73,32 @@ watch(
     maStream.value?.scrollTo({ top: maStream.value.scrollHeight })
   },
 )
+function cloneSave() {
+  return adventure.currentSave ? (JSON.parse(JSON.stringify(adventure.currentSave)) as typeof adventure.currentSave) : undefined
+}
 function maSend() {
   if (ma.turnLoading) return
   const v = input.value.trim()
   input.value = ''
   void (async () => {
-    // 发送前整体覆盖快照（含本次输入），供「重试」退回本轮
-    await adventure.captureMaTurn(v)
-    await ma.submit(v || undefined)
-    await applyMaSavePatch()
+    // 新一轮开始：清空上一轮快照并同步存档基线
+    await ma.beginTurn(cloneSave())
+    await ma.submit(v || undefined, async () => {
+      // 每拍结束即应用存档变更，保证轮内快照里的存档不滞后
+      await applyMaSavePatch()
+      syncSceneValue()
+    })
     syncSceneValue()
   })()
 }
-// 每轮结束后应用旁白产生的存档变更（面板/背包/位置等）
+// 每拍结束后应用旁白产生的存档变更（面板/背包/位置等）
 async function applyMaSavePatch() {
   const p = ma.ma?.pendingSavePatch
   if (!p) return
   await ma.patchMa({ pendingSavePatch: null })
   await adventure.applyExternalSavePatch(p)
+  ma.setSnapshotSave(cloneSave())
 }
-// 特殊指令：当前生效的禁令（多智能体存 maState，普通模式存 WorldState）
-const activeBans = computed(() =>
-  isMultiAgent.value ? (ma.ma?.bannedEvents ?? []) : (adventure.bannedEvents ?? []),
-)
-function removeBan(text: string) {
-  if (isMultiAgent.value) void ma.removeBanned(text)
-  else void adventure.removeBanEvent(text)
-}
-
 // 把当前场景值同步给多智能体（用于世界书精确匹配）
 function syncSceneValue() {
   const w = worldStore.currentWorld
@@ -112,83 +107,92 @@ function syncSceneValue() {
   const v = String(save.panel[w.sceneField] ?? '')
   if (v && v !== (ma.ma?.sceneValue ?? '')) void ma.patchMa({ sceneValue: v })
 }
-// 重试：整体退回本轮（与普通模式语义一致），输入填回输入框供修改
-async function maRetry() {
-  if (ma.turnLoading) return
-  if (!window.confirm('退回本轮？本轮生成的剧情、角色记忆与状态都会被撤销；你的输入会填回输入框，可修改后再发送。')) return
+
+// ===== 多智能体：长按发言者 → 回退 / 改写 =====
+const maMenuSeq = ref<number | null>(null)
+const maMenuSpeaker = ref('')
+const maRollbackConfirm = ref(false)
+const maRewriteSeq = ref<number | null>(null)
+const maRewriteEditor = ref(false)
+const maRewriteConfirm = ref(false)
+const maRewriteText = ref('')
+const maActionError = ref('')
+const maBusy = ref(false)
+let speakerPressTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearSpeakerPress() {
+  if (speakerPressTimer) clearTimeout(speakerPressTimer)
+  speakerPressTimer = null
+}
+function onSpeakerPointerDown(m: { seq: number; speakerName: string }, e: PointerEvent) {
+  if (ma.turnLoading || maBusy.value) return
+  if (e.button !== undefined && e.button !== 0) return
+  clearSpeakerPress()
+  speakerPressTimer = setTimeout(() => {
+    speakerPressTimer = null
+    maMenuSeq.value = m.seq
+    maMenuSpeaker.value = m.speakerName
+  }, 480)
+}
+function closeMaModals() {
+  maMenuSeq.value = null
+  maRollbackConfirm.value = false
+  maRewriteSeq.value = null
+  maRewriteEditor.value = false
+  maRewriteConfirm.value = false
+  maRewriteText.value = ''
+  maActionError.value = ''
+}
+async function restoreMaSave(save?: typeof adventure.currentSave) {
+  if (save) await adventure.restoreSave(save)
+  syncSceneValue()
+}
+async function confirmMaRollback() {
+  if (maMenuSeq.value === null || maBusy.value) return
+  const seq = maMenuSeq.value
+  maBusy.value = true
   try {
-    const restored = await adventure.retryMaTurn()
-    if (restored !== null) input.value = restored
-    syncSceneValue()
-  } catch (e) {
-    ma.error = e instanceof Error ? e.message : String(e)
+    const save = await ma.rollbackToSnapshot(seq + 1)
+    if (save) {
+      await restoreMaSave(save)
+      closeMaModals()
+    } else {
+      maActionError.value = '该消息没有可用的回退快照（仅支持最近一轮）'
+    }
+  } finally {
+    maBusy.value = false
+  }
+}
+function openMaRewriteEditor() {
+  if (maMenuSeq.value === null) return
+  const m = ma.messages.find((x) => x.seq === maMenuSeq.value)
+  if (!m) return
+  maRewriteSeq.value = m.seq
+  maMenuSeq.value = null
+  maRewriteText.value = m.text
+  maRewriteEditor.value = true
+}
+async function confirmMaRewrite() {
+  if (maRewriteSeq.value === null || maBusy.value) return
+  const seq = maRewriteSeq.value
+  maBusy.value = true
+  try {
+    const res = await ma.rewriteMessage(seq, maRewriteText.value, restoreMaSave)
+    if (res.ok) {
+      // 改写调用可能产生新的 patchSave，基于已恢复的存档立即应用
+      await applyMaSavePatch()
+      await ma.refreshLastSnapshotSave()
+      syncSceneValue()
+      closeMaModals()
+    }
+  } finally {
+    maBusy.value = false
   }
 }
 function maChoose(o: string) {
   input.value = o
   void nextTick(() => actionInputEl.value?.focus())
 }
-async function ensureMa() {
-  const id = worldStore.currentWorldId
-  if (id) await ma.open(id)
-}
-async function onMaAutoAdvanceInput(e: Event) {
-  const n = Math.round(Number((e.target as HTMLInputElement).value))
-  if (!Number.isFinite(n)) return
-  await ensureMa()
-  await ma.patchMa({ autoAdvance: Math.max(1, Math.min(10, n)) })
-}
-async function onMaHeartbeatInput(e: Event) {
-  const n = Math.round(Number((e.target as HTMLInputElement).value))
-  if (!Number.isFinite(n)) return
-  await ensureMa()
-  await ma.patchMa({ heartbeatInterval: Math.max(1, Math.min(10, n)) })
-}
-const difficultyOrder = ['easy', 'normal', 'hard', 'nightmare'] as const
-const difficultyLabels = ['简单', '正常', '困难', '噩梦']
-const difficultyIndex = computed(() => {
-  const i = difficultyOrder.indexOf(settings.difficulty)
-  return i >= 0 ? i : 1
-})
-function onDifficultyInput(e: Event) {
-  const i = Number((e.target as HTMLInputElement).value)
-  void settings.setDifficulty(difficultyOrder[i] ?? 'normal')
-}
-
-const narrativeSpeedOrder = ['fine', 'normal', 'fast', 'rapid'] as const
-const narrativeSpeedLabels = ['精细', '正常', '快速', '极速']
-const narrativeSpeedIndex = computed(() => {
-  const i = narrativeSpeedOrder.indexOf(settings.narrativeSpeed)
-  return i >= 0 ? i : 1
-})
-function onNarrativeSpeedInput(e: Event) {
-  const i = Number((e.target as HTMLInputElement).value)
-  void settings.setNarrativeSpeed(narrativeSpeedOrder[i] ?? 'normal')
-}
-
-const eventFreqOrder = ['none', 'normal', 'frequent', 'doom'] as const
-const eventFreqLabels = ['无', '正常', '频繁', '厄运']
-const eventFreqIndex = computed(() => {
-  const i = eventFreqOrder.indexOf(settings.eventFrequency)
-  return i >= 0 ? i : 1
-})
-function onEventFreqInput(e: Event) {
-  const i = Number((e.target as HTMLInputElement).value)
-  void settings.setEventFrequency(eventFreqOrder[i] ?? 'normal')
-}
-
-const narrativeDetailOrder = ['brief', 'normal', 'detailed', 'extreme'] as const
-const narrativeDetailLabels = ['简洁', '常规', '精细', '极致']
-const narrativeDetailIndex = computed(() => {
-  const i = narrativeDetailOrder.indexOf(settings.narrativeDetail)
-  return i >= 0 ? i : 1
-})
-function onNarrativeDetailInput(e: Event) {
-  const i = Number((e.target as HTMLInputElement).value)
-  void settings.setNarrativeDetail(narrativeDetailOrder[i] ?? 'normal')
-}
-
-
 
 // 允许改写：双击最新页内容可编辑，行动前 AI 先同步改写内容
 const editingPage = ref(false)
@@ -378,6 +382,7 @@ async function begin() {
     await adventure.startAdventure(startInput.value.trim(), opts, hiddenPreset.value)
     const page = adventure.currentPage
     if (wid && page) {
+      ma.setSnapshotSave(cloneSave())
       await ma.seedOpening({
         worldId: wid,
         playerInput: startInput.value.trim(),
@@ -435,13 +440,6 @@ async function rollback() {
           class="rollback-btn"
           :disabled="adventure.loading"
           @click="rollback"
-        >
-          重试
-        </button>
-        <button
-          v-if="isMultiAgent && adventure.pendingMaTurn && !ma.turnLoading"
-          class="rollback-btn"
-          @click="maRetry"
         >
           重试
         </button>
@@ -522,8 +520,17 @@ async function rollback() {
             class="ma-msg"
             :class="{ self: m.speakerId === PLAYER_ID, narrator: m.speakerId === NARRATOR_ID }"
           >
-            <div class="ma-speaker">
+            <div
+              class="ma-speaker"
+              :class="{ pressable: ma.snapshots.some((s) => s.seq === m.seq) && !ma.turnLoading }"
+              @pointerdown="onSpeakerPointerDown(m, $event)"
+              @pointerup="clearSpeakerPress"
+              @pointercancel="clearSpeakerPress"
+              @pointerleave="clearSpeakerPress"
+              @contextmenu.prevent
+            >
               {{ m.speakerName }}
+              <span v-if="m.edited" class="ma-edited">已改写</span>
               <span v-if="settings.maGodView && !m.knows.includes(PLAYER_ID)" class="ma-blind">你的角色不知情</span>
             </div>
             <div class="ma-text">{{ m.text }}</div>
@@ -543,6 +550,7 @@ async function rollback() {
           </p>
         </div>
         <div class="ma-controls">
+          <AdventureSettings />
           <div v-if="ma.pendingPlayer" class="ma-waiting">大家都在等你。</div>
           <button
             v-for="(o, i) in ma.currentOptions"
@@ -609,144 +617,7 @@ async function rollback() {
       </div>
 
       <div v-if="isLatest" class="controls">
-        <div class="adventure-settings">
-          <button class="settings-toggle" @click="adventureSettingsOpen = !adventureSettingsOpen">
-            <span>冒险设置</span>
-            <span class="settings-arrow">{{ adventureSettingsOpen ? '▾' : '▸' }}</span>
-          </button>
-          <template v-if="adventureSettingsOpen">
-            <div class="setting-row">
-              <span class="setting-label">叙事推进速度</span>
-              <input
-                type="range"
-                class="difficulty-range"
-                min="0"
-                max="3"
-                step="1"
-                :value="narrativeSpeedIndex"
-                @input="onNarrativeSpeedInput"
-              />
-              <span class="difficulty-value">{{ narrativeSpeedLabels[narrativeSpeedIndex] }}</span>
-            </div>
-            <div class="setting-row">
-              <span class="setting-label">突发事件频率</span>
-              <input
-                type="range"
-                class="difficulty-range"
-                min="0"
-                max="3"
-                step="1"
-                :value="eventFreqIndex"
-                @input="onEventFreqInput"
-              />
-              <span class="difficulty-value">{{ eventFreqLabels[eventFreqIndex] }}</span>
-            </div>
-            <div class="setting-row">
-              <span class="setting-label">描写细致程度</span>
-              <input
-                type="range"
-                class="difficulty-range"
-                min="0"
-                max="3"
-                step="1"
-                :value="narrativeDetailIndex"
-                @input="onNarrativeDetailInput"
-              />
-              <span class="difficulty-value">{{ narrativeDetailLabels[narrativeDetailIndex] }}</span>
-            </div>
-            <div v-if="narrativeDetailIndex >= 2" class="setting-hint">
-              建议选择较大的允许模型输出的文本长度
-            </div>
-            <div class="setting-row">
-              <span class="setting-label">游戏难度调整</span>
-              <input
-                type="range"
-                class="difficulty-range"
-                min="0"
-                max="3"
-                step="1"
-                :value="difficultyIndex"
-                @input="onDifficultyInput"
-              />
-              <span class="difficulty-value">{{ difficultyLabels[difficultyIndex] }}</span>
-            </div>
-            <label class="setting-row">
-
-              <span class="setting-label">允许改写</span>
-              <input
-                type="checkbox"
-                :checked="settings.allowRewrite"
-                @change="settings.setAllowRewrite(($event.target as HTMLInputElement).checked)"
-              />
-            </label>
-            <template v-if="isMultiAgent">
-              <div class="setting-row">
-                <span class="setting-label">自动推进</span>
-                <input
-                  type="range"
-                  class="difficulty-range"
-                  min="1"
-                  max="10"
-                  step="1"
-                  :value="maAutoAdvance"
-                  @input="onMaAutoAdvanceInput"
-                />
-                <span class="difficulty-value">{{ maAutoAdvance }} 拍</span>
-              </div>
-              <div class="setting-row">
-                <span class="setting-label">旁白心跳</span>
-                <input
-                  type="range"
-                  class="difficulty-range"
-                  min="1"
-                  max="10"
-                  step="1"
-                  :value="maHeartbeat"
-                  @input="onMaHeartbeatInput"
-                />
-                <span class="difficulty-value">{{ maHeartbeat }} 拍</span>
-              </div>
-              <div class="setting-hint">
-                自动推进：每轮最多连续推进几拍（1 = 每次都由你发送）；轮到你的角色时立即暂停并重新计数。
-                旁白心跳：连续多少拍没有旁白就强制插入一次，避免场景与伏笔过时。
-              </div>
-              <label class="setting-row">
-                <span class="setting-label">上帝视角</span>
-                <input
-                  type="checkbox"
-                  :checked="settings.maGodView"
-                  @change="settings.setMaGodView(($event.target as HTMLInputElement).checked)"
-                />
-              </label>
-              <div v-if="settings.maGodView" class="setting-hint">
-                标出你的角色不知情的消息，并显示旁白的伏笔清单。仅供复盘与排查，不影响剧情推进。
-              </div>
-            </template>
-            <div class="commands-help">
-              <button class="settings-toggle" @click="commandsOpen = !commandsOpen">
-                <span>特殊指令</span>
-                <span class="settings-arrow">{{ commandsOpen ? '▾' : '▸' }}</span>
-              </button>
-              <template v-if="commandsOpen">
-                <p class="setting-hint">在输入框里写指令，可与其他文字混用；指令本身不会进入剧情。</p>
-                <ul class="cmd-list">
-                  <li><code>（指令：终止事件，旧城门的火灾）</code>不再提及该事件并清理相关记录（10 回合）</li>
-                  <li><code>（指令：跳过，打斗过程）</code>用一句话带过，不展开</li>
-                  <li><code>（指令：换场，第二天清晨的城门口）</code>直接跳到下一个场景</li>
-                  <li><code>（指令：回顾，与铁匠的约定）</code>先简要回顾已知信息</li>
-                </ul>
-                <p class="setting-hint">括号与冒号全角/半角均可；只有带「指令：」前缀才会生效。</p>
-                <div v-if="activeBans.length" class="ban-list">
-                  <p class="ban-title">生效中的禁令</p>
-                  <div v-for="b in activeBans" :key="b.text" class="ban-item">
-                    <span>{{ b.text }}（剩 {{ b.roundsLeft }} 回合）</span>
-                    <button class="ban-remove" @click="removeBan(b.text)">解除</button>
-                  </div>
-                </div>
-              </template>
-            </div>
-          </template>
-        </div>
+        <AdventureSettings />
         <button
           v-for="(o, i) in currentPage?.options ?? []"
           :key="i"
@@ -786,6 +657,59 @@ async function rollback() {
 
     <!-- 多智能体玩法说明（只在开始时弹一次，非剧情内容） -->
     <MaGuideModal v-if="showMaGuide" @close="showMaGuide = false" />
+
+    <!-- 多智能体：长按发言者 → 回退 / 改写 -->
+    <div v-if="maMenuSeq !== null" class="ma-overlay" @click.self="closeMaModals">
+      <div class="ma-dialog">
+        <h3>{{ maMenuSpeaker }}</h3>
+        <p class="ma-dialog-tip">长按这条消息，要如何操作？</p>
+        <p v-if="maActionError" class="ma-dialog-error">⚠ {{ maActionError }}</p>
+        <div class="ma-dialog-actions">
+          <button
+            class="ma-dlg-primary"
+            :disabled="maBusy || !ma.snapshots.some((s) => s.seq === (maMenuSeq ?? -1) + 1)"
+            title="已是最新消息时无需回退"
+            @click="maRollbackConfirm = true"
+          >
+            回退
+          </button>
+          <button class="ma-dlg-secondary" :disabled="maBusy" @click="openMaRewriteEditor">改写</button>
+          <button class="ma-dlg-cancel" @click="closeMaModals">取消</button>
+        </div>
+      </div>
+    </div>
+    <div v-if="maRollbackConfirm && maMenuSeq !== null" class="ma-overlay" @click.self="closeMaModals">
+      <div class="ma-dialog">
+        <h3>是否确认回退</h3>
+        <p class="ma-dialog-tip">回退到这条消息完成时，之后的剧情、记忆与状态都会被撤销；你可以重新输入或继续推进。</p>
+        <div class="ma-dialog-actions">
+          <button class="ma-dlg-primary" :disabled="maBusy" @click="confirmMaRollback">确认</button>
+          <button class="ma-dlg-cancel" @click="maRollbackConfirm = false">取消</button>
+        </div>
+      </div>
+    </div>
+    <div v-if="maRewriteEditor" class="ma-overlay" @click.self="closeMaModals">
+      <div class="ma-dialog ma-dialog-wide">
+        <h3>改写消息</h3>
+        <textarea v-model="maRewriteText" class="ma-rewrite-input" rows="6" placeholder="编辑这条消息的内容…" />
+        <p class="ma-dialog-tip">完成后会回退到这条消息之前，并按新内容同步相关存储（旁白同步世界书/存档，角色同步自身记忆，路人仅改文本）。</p>
+        <div class="ma-dialog-actions">
+          <button class="ma-dlg-cancel" @click="closeMaModals">取消</button>
+          <button class="ma-dlg-primary" :disabled="maBusy || !maRewriteText.trim()" @click="maRewriteConfirm = true">完成</button>
+        </div>
+      </div>
+    </div>
+    <div v-if="maRewriteConfirm && maRewriteSeq !== null" class="ma-overlay" @click.self="closeMaModals">
+      <div class="ma-dialog">
+        <h3>确认改写</h3>
+        <p class="ma-dialog-tip">确认后回退到这条消息之前，仅保留你修改后的这条消息并同步相关存储，之后的剧情需要重新推进。</p>
+        <p v-if="maActionError" class="ma-dialog-error">⚠ {{ maActionError }}</p>
+        <div class="ma-dialog-actions">
+          <button class="ma-dlg-primary" :disabled="maBusy" @click="confirmMaRewrite">确认</button>
+          <button class="ma-dlg-cancel" @click="maRewriteConfirm = false">取消</button>
+        </div>
+      </div>
+    </div>
 
   </div>
 </template>
@@ -984,6 +908,102 @@ async function rollback() {
   font-size: 12px;
   color: var(--muted);
   margin-bottom: 3px;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: manipulation;
+}
+.ma-speaker.pressable {
+  cursor: pointer;
+}
+.ma-edited {
+  margin-left: 6px;
+  font-size: 10px;
+  color: var(--active);
+  border: 1px solid var(--active);
+  border-radius: 4px;
+  padding: 0 4px;
+}
+.ma-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.ma-dialog {
+  width: 100%;
+  max-width: 360px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 18px;
+  color: var(--text);
+}
+.ma-dialog-wide {
+  max-width: 520px;
+}
+.ma-dialog h3 {
+  font-size: 16px;
+  margin-bottom: 8px;
+}
+.ma-dialog-tip {
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.6;
+  margin-bottom: 12px;
+}
+.ma-dialog-error {
+  font-size: 12px;
+  color: var(--danger);
+  margin-bottom: 10px;
+}
+.ma-dialog-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+.ma-dialog-actions button {
+  border-radius: 8px;
+  padding: 8px 16px;
+  font-size: 14px;
+  cursor: pointer;
+}
+.ma-dialog-actions button:disabled {
+  opacity: 0.45;
+}
+.ma-dlg-primary {
+  background: var(--active);
+  color: #fff;
+  border: none;
+  font-weight: 600;
+}
+.ma-dlg-secondary {
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+.ma-dlg-cancel {
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+.ma-rewrite-input {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  padding: 10px;
+  font-size: 14px;
+  line-height: 1.6;
+  resize: vertical;
+  margin-bottom: 10px;
 }
 .ma-text {
   font-size: var(--font-size-narration, 16px);
@@ -1010,41 +1030,6 @@ async function rollback() {
 .ma-waiting {
   font-size: 12px;
   color: #c9a227;
-}
-.cmd-list {
-  margin: 6px 0 4px;
-  padding-left: 16px;
-  font-size: 12px;
-  line-height: 1.8;
-  color: var(--muted);
-}
-.cmd-list code {
-  color: #c9a227;
-  font-size: 12px;
-}
-.ban-list {
-  margin-top: 8px;
-  font-size: 12px;
-}
-.ban-title {
-  color: var(--muted);
-  margin-bottom: 4px;
-}
-.ban-item {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  padding: 2px 0;
-}
-.ban-remove {
-  background: none;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  border-radius: 6px;
-  color: var(--muted);
-  font-size: 11px;
-  padding: 1px 8px;
-  cursor: pointer;
 }
 .ma-blind {
   margin-left: 6px;
@@ -1180,70 +1165,6 @@ async function rollback() {
   gap: 10px;
   padding-bottom: 8px;
 }
-.adventure-settings {
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  overflow: hidden;
-}
-.settings-toggle {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  background: var(--surface);
-  border: none;
-  color: var(--text);
-  padding: 12px 14px;
-  font-size: 14px;
-  font-weight: 600;
-  cursor: pointer;
-}
-.settings-arrow {
-  color: var(--muted);
-  font-size: 13px;
-}
-.setting-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 14px;
-  border-top: 1px solid var(--border);
-  background: var(--surface-2);
-  cursor: pointer;
-}
-.setting-label {
-  font-size: 13px;
-  color: var(--text);
-}
-.setting-row input[type='checkbox'] {
-  width: 16px;
-  height: 16px;
-  cursor: pointer;
-  flex: none;
-}
-.difficulty-range {
-  flex: 1;
-  min-width: 0;
-  accent-color: var(--active);
-}
-.difficulty-value {
-  flex: none;
-  font-size: 13px;
-  color: var(--active);
-  font-weight: 600;
-  min-width: 44px;
-  text-align: right;
-}
-.setting-hint {
-  font-size: 12px;
-  color: var(--muted);
-  padding-left: 8px;
-  margin-top: -4px;
-  margin-bottom: 4px;
-  line-height: 1.5;
-}
-
 .option {
   text-align: left;
   background: var(--surface);

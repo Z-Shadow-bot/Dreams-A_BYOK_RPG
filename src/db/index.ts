@@ -1,7 +1,7 @@
-import type { World, WorldState, StoryPage, SavePoint, MaState, AgentState, StoryMessage } from '@/types'
+import type { World, WorldState, StoryPage, SavePoint, MaState, AgentState, StoryMessage, MaMessageSnapshot } from '@/types'
 
 const DB_NAME = 'dreams'
-const DB_VERSION = 2
+const DB_VERSION = 3
 
 const STORES = {
   worlds: 'worlds',
@@ -12,6 +12,7 @@ const STORES = {
   maStates: 'maStates',
   agents: 'agents',
   messages: 'messages',
+  maSnapshots: 'maSnapshots',
 } as const
 
 let dbPromise: Promise<IDBDatabase> | null = null
@@ -52,6 +53,12 @@ function openDB(): Promise<IDBDatabase> {
         const msgs = db.createObjectStore(STORES.messages, { keyPath: 'id' })
         msgs.createIndex('worldId', 'worldId', { unique: false })
         msgs.createIndex('worldId_seq', ['worldId', 'seq'], { unique: false })
+      }
+      // ===== v3：多智能体按消息快照（长按回退/改写）=====
+      if (!db.objectStoreNames.contains(STORES.maSnapshots)) {
+        const snaps = db.createObjectStore(STORES.maSnapshots, { keyPath: 'id' })
+        snaps.createIndex('worldId', 'worldId', { unique: false })
+        snaps.createIndex('worldId_seq', ['worldId', 'seq'], { unique: false })
       }
     }
     req.onsuccess = () => resolve(req.result)
@@ -130,6 +137,9 @@ export async function deleteWorld(id: string): Promise<void> {
   const msgKeys = await withStore<IDBValidKey[]>(STORES.messages, 'readonly', (s) =>
     req(s.index('worldId').getAllKeys(id)),
   )
+  const snapKeys = await withStore<IDBValidKey[]>(STORES.maSnapshots, 'readonly', (s) =>
+    req(s.index('worldId').getAllKeys(id)),
+  )
   const db = await openDB()
   const tx = db.transaction(
     [
@@ -140,6 +150,7 @@ export async function deleteWorld(id: string): Promise<void> {
       STORES.maStates,
       STORES.agents,
       STORES.messages,
+      STORES.maSnapshots,
     ],
     'readwrite',
   )
@@ -154,6 +165,8 @@ export async function deleteWorld(id: string): Promise<void> {
   for (const k of agentKeys) agentStore.delete(k)
   const msgStore = tx.objectStore(STORES.messages)
   for (const k of msgKeys) msgStore.delete(k)
+  const snapStore = tx.objectStore(STORES.maSnapshots)
+  for (const k of snapKeys) snapStore.delete(k)
   await new Promise((resolve, reject) => {
     tx.oncomplete = () => resolve(undefined)
     tx.onerror = () => reject(tx.error)
@@ -321,5 +334,39 @@ export async function replaceMessages(worldId: string, msgs: StoryMessage[]): Pr
   await withStore(STORES.messages, 'readwrite', (s) => {
     for (const k of keys) s.delete(k)
     for (const m of msgs) s.put(deepClone(m))
+  })
+}
+
+// ===== 多智能体：按消息快照 =====
+export async function listMaSnapshots(worldId: string): Promise<MaMessageSnapshot[]> {
+  const arr = await getAllByIndex<MaMessageSnapshot>(STORES.maSnapshots, 'worldId', worldId)
+  return arr.sort((a, b) => a.seq - b.seq)
+}
+
+export async function putMaSnapshot(snap: MaMessageSnapshot): Promise<void> {
+  await withStore(STORES.maSnapshots, 'readwrite', (s) => req(s.put(deepClone(snap))))
+}
+
+// 删除 seq >= fromSeq 的快照（回退/改写后裁掉失效的未来快照）
+export async function deleteMaSnapshotsFrom(worldId: string, fromSeq: number): Promise<void> {
+  const keys = await withStore<IDBValidKey[]>(STORES.maSnapshots, 'readonly', (s) => {
+    const idx = s.index('worldId_seq')
+    const range = IDBKeyRange.bound([worldId, fromSeq], [worldId, Number.MAX_SAFE_INTEGER])
+    return req(idx.getAllKeys(range))
+  })
+  if (keys.length === 0) return
+  await withStore(STORES.maSnapshots, 'readwrite', (s) => {
+    for (const k of keys) s.delete(k)
+  })
+}
+
+// 清空某世界的全部快照（新一轮开始时调用，防止无限增长）
+export async function clearMaSnapshots(worldId: string): Promise<void> {
+  const keys = await withStore<IDBValidKey[]>(STORES.maSnapshots, 'readonly', (s) =>
+    req(s.index('worldId').getAllKeys(worldId)),
+  )
+  if (keys.length === 0) return
+  await withStore(STORES.maSnapshots, 'readwrite', (s) => {
+    for (const k of keys) s.delete(k)
   })
 }

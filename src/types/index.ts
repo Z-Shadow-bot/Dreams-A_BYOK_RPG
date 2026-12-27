@@ -129,6 +129,21 @@ export interface StoryMessage {
   appliedTo: string[] // 已吸收进记忆的 charId 集合
   createdAt: number
   meta?: { day: number; minute: number }
+  edited?: boolean // 玩家手动改写过的消息（改写调用时按新文本同步存储）
+  turnId?: string // 所属轮次（用于长按快照校验）
+}
+
+// 多智能体「按消息」快照：每条消息写入前的完整状态，供长按回退/改写精确恢复
+export interface MaMessageSnapshot {
+  id: string
+  worldId: string
+  turnId: string
+  seq: number // 即将写入的消息序号（快照 = 该消息之前、seq-1 之后的状态）
+  ma: MaState
+  agents: AgentState[]
+  lorebook?: LoreEntry[]
+  save?: SaveData
+  createdAt: number
 }
 
 export const NARRATOR_ID = '__narrator__'
@@ -277,24 +292,11 @@ export interface WorldState {
     currentIndex: number
     lorebook: LoreEntry[] | null
   } | null
-  // 多智能体：本轮回退快照（每次提交前整体覆盖，重试时整体退回）
-  pendingMaTurn?: MaTurnSnapshot | null
   // 普通模式：「终止事件」禁令（倒计时制，每回合 -1，归零失效）
   bannedEvents?: BannedEvent[]
   npcSurpriseCounter?: number // 距下一次"久未见 NPC 随机引入"还剩的回合数（1-10 随机重置）
   createdAt: number
   updatedAt: number
-}
-
-// 多智能体一轮的完整快照（一次提交可能推进多拍）
-export interface MaTurnSnapshot {
-  beforeSeq: number // 本轮之前的最大消息序号（-1 表示空）
-  input?: string // 玩家本轮输入（重试时填回输入框，可修改）
-  ma: MaState // 时钟/场景/伏笔/beat/战斗全量
-  agents: AgentState[] // 全部角色状态（含 rev，回退后异步写回自动失效）
-  lorebook?: LoreEntry[] // 世界书快照（旁白可能修改）
-  save?: SaveData // 存档快照（旁白 patchSave 可能修改）
-  createdAt: number
 }
 
 // ===== 存档点 =====

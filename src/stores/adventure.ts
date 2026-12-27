@@ -26,7 +26,7 @@ import { parseSpecialCommands, addBanned, tickBanned, bannedPrompt, purgeInstruc
 import { compressDualEntries } from '@/ai/loreCompress'
 import { errorMessage } from '@/ai/client'
 import { createId } from '@/types'
-import type { SaveData, StoryPage, SavePoint, WorldState, PanelField, LoreEntry, PresetCharacter, MaState, AgentState, StoryMessage, MaTurnSnapshot, BannedEvent } from '@/types'
+import type { SaveData, StoryPage, SavePoint, WorldState, PanelField, LoreEntry, PresetCharacter, MaState, AgentState, StoryMessage, BannedEvent } from '@/types'
 import { useSettingsStore } from './settings'
 import { useWorldStore, normalizeImportedLorebook } from './world'
 import { useMaStore } from './multiagent'
@@ -142,8 +142,6 @@ export const useAdventureStore = defineStore('adventure', {
       currentIndex: number
       lorebook: LoreEntry[] | null
     },
-    // 多智能体：本轮回退快照（每次提交前整体覆盖，重试时整体退回）
-    pendingMaTurn: null as MaTurnSnapshot | null,
     bannedEvents: [] as BannedEvent[], // 普通模式的「终止事件」禁令（倒计时）
     recoveryNote: null as string | null, // 截断自动降级时展示的提示文案
     loadingEndTime: 0, // 最近一次生成完成的毫秒时间戳（用于返回冒险页时判断是否需要滚动到顶部）
@@ -207,7 +205,6 @@ export const useAdventureStore = defineStore('adventure', {
       // 恢复待重试状态：上次行动出错时保存的回退点，退出重进后仍可点「重试」回退
       // 注意必须显式置空：切换世界时若不加 else，会残留上一个世界的快照
       this.pendingRetry = state?.pendingRetry ?? null
-      this.pendingMaTurn = state?.pendingMaTurn ?? null
       this.bannedEvents = state?.bannedEvents ?? []
       // 恢复"久未见 NPC 随机引入"计数；无记录（或非正数）则随机 1-10
       this.npcSurpriseCounter = state?.npcSurpriseCounter && state.npcSurpriseCounter > 0
@@ -255,7 +252,6 @@ export const useAdventureStore = defineStore('adventure', {
         currentSave: clone(this.currentSave as SaveData),
         currentIndex: this.currentIndex,
         pendingRetry: this.pendingRetry ? clone(this.pendingRetry) : null,
-        pendingMaTurn: this.pendingMaTurn ? clone(this.pendingMaTurn) : null,
         bannedEvents: this.bannedEvents.length > 0 ? clone(this.bannedEvents) : undefined,
         npcSurpriseCounter: this.npcSurpriseCounter,
         createdAt: Date.now(),
@@ -294,7 +290,6 @@ export const useAdventureStore = defineStore('adventure', {
       this.lastStartOpts = opts
       this.lastHiddenPreset = hiddenPreset
       this.pendingRetry = null
-      this.pendingMaTurn = null
       this.loading = true
       this.error = null
       this.recoveryNote = null
@@ -545,52 +540,7 @@ export const useAdventureStore = defineStore('adventure', {
       this.bannedEvents = (this.bannedEvents ?? []).filter((b) => b.text !== text)
       await this.persistState()
     },
-    // 多智能体：提交前捕获完整快照（每次覆盖旧快照），供「重试」整体退回
-    async captureMaTurn(input?: string) {
-      const world = useWorldStore().currentWorld
-      const worldId = this.worldId
-      const maStore = useMaStore()
-      if (!world || !worldId || !maStore.ma || maStore.worldId !== worldId) {
-        this.pendingMaTurn = null
-        return
-      }
-      const beforeSeq = maStore.messages.reduce((m, x) => Math.max(m, x.seq), -1)
-      this.pendingMaTurn = {
-        beforeSeq,
-        input: (input ?? '').trim() || undefined,
-        ma: clone(maStore.ma),
-        agents: clone(maStore.agents),
-        lorebook: Array.isArray(world.lorebook) ? clone(world.lorebook) : undefined,
-        save: this.currentSave ? clone(this.currentSave) : undefined,
-        createdAt: Date.now(),
-      }
-      await this.persistState()
-    },
-
-    // 多智能体：整体退回上一轮，返回当时的输入（填回输入框，可修改后再发）
-    async retryMaTurn(): Promise<string | null> {
-      const snap = this.pendingMaTurn
-      const worldId = this.worldId
-      if (!snap || !worldId) return null
-      const maStore = useMaStore()
-      const keep = maStore.messages.filter((m) => m.seq <= snap.beforeSeq)
-      await maStore.restoreSnapshot(worldId, clone(snap.ma), clone(snap.agents), keep)
-      if (snap.lorebook !== undefined) {
-        try {
-          await useWorldStore().updateWorld(worldId, { lorebook: clone(snap.lorebook) })
-        } catch {
-          /* 世界可能已被删除，忽略 */
-        }
-      }
-      if (snap.save) {
-        this.currentSave = clone(snap.save)
-      }
-      this.pendingMaTurn = null
-      await this.persistState()
-      return snap.input ?? null
-    },
-
-    // 多智能体：应用旁白产生的存档变更（由视图层在每轮结束后调用）
+    // 多智能体：应用旁白产生的存档变更（由视图层在每拍结束后调用）
     async applyExternalSavePatch(patch: unknown) {
       const worldStore = useWorldStore()
       const world = worldStore.currentWorld
@@ -600,6 +550,11 @@ export const useAdventureStore = defineStore('adventure', {
       if (!base) return
       const next = normalizeSave(applySavePatch(base, patch), world.panelSchema)
       this.currentSave = next
+      await this.persistState()
+    },
+    // 多智能体：长按回退/改写时按快照整体恢复存档
+    async restoreSave(save: SaveData) {
+      this.currentSave = clone(save)
       await this.persistState()
     },
     async createSavePoint(name: string) {      if (!this.worldId || !this.currentSave || this.totalPages === 0) return
@@ -638,7 +593,6 @@ export const useAdventureStore = defineStore('adventure', {
     async loadSavePoint(sp: SavePoint) {
       const worldId = this.worldId
       if (!worldId) return
-      this.pendingMaTurn = null
       const worldStore = useWorldStore()
       // 恢复存档时的完整世界快照（核心设定 + 面板字段 + 世界书），确保时间线一致
       if (sp.lorebook !== undefined || sp.worldSetting !== undefined || sp.panelSchema !== undefined) {
@@ -671,7 +625,9 @@ export const useAdventureStore = defineStore('adventure', {
       if (this.worldId !== worldId) return
       // 多智能体快照：整体替换消息流与角色状态（rev 回退使在途异步写入失效）
       if (sp.maState && Array.isArray(sp.agents)) {
-        await useMaStore().restoreSnapshot(worldId, clone(sp.maState), clone(sp.agents), clone(sp.messages ?? []))
+        const maStore = useMaStore()
+        await maStore.restoreSnapshot(worldId, clone(sp.maState), clone(sp.agents), clone(sp.messages ?? []))
+        await maStore.clearSnapshots(worldId)
         if (this.worldId !== worldId) return
       }
       await this.persistState()
@@ -726,7 +682,6 @@ export const useAdventureStore = defineStore('adventure', {
       this.lastHiddenPreset = null
       this.eggBgmPending = null
       this.pendingRetry = null
-      this.pendingMaTurn = null
       this.recoveryNote = null
       this.draftInput = ''
       this.error = null
@@ -1065,6 +1020,7 @@ export const useAdventureStore = defineStore('adventure', {
             worldId: world.id,
           })) as StoryMessage[]
           await useMaStore().restoreSnapshot(world.id, maState, agents, messages)
+          await useMaStore().clearSnapshots(world.id)
         }
       } catch (e) {
         await worldStore.removeWorld(world.id)
