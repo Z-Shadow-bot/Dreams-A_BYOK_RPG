@@ -241,7 +241,7 @@ export interface World {
   dlcLoreTitles?: string[] // DLC 初始世界书条目的 title 列表（更新 DLC 时用于区分初始条目与玩家添加条目）
   sourceId?: string // 导入世界的源 id（用于后续导入同一源世界时识别为「更新」而非「新建」）
   baseLoreTitles?: string[] // 分享/导入世界的基线条目 title 列表（导入更新时区分基线条目与玩家新增条目，作用同 dlcLoreTitles）
-  multiAgent?: boolean // 多智能体模式：创建世界时二选一，创建后不可更改
+  multiAgent?: boolean // 冒险模式锁定标记：首次「开始冒险」时二选一并写盘，重新开始冒险可解锁
 }
 
 // ===== 预设角色（DLC 提供的可选起始角色） =====
@@ -255,6 +255,7 @@ export interface PresetCharacter {
 export interface DlcManifest {
   type: 'dreams-dlc'
   version: number
+  dlcId?: string // 稳定 DLC 标识（新版包携带；旧包无此字段时按世界名/BGM 映射识别）
   title: string
   world: {
     name: string

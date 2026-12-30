@@ -52,6 +52,8 @@ async function nativeSse(spec: Awaited<ReturnType<typeof buildAiRequest>>, handl
     if (settled) return
     settled = true
     if (timer) clearTimeout(timer)
+    // 主动取消原生侧连接：超时/错误/结束时让后台线程立即断开，避免继续烧 token
+    if (activeId >= 0) void SseStream.cancel({ id: activeId }).catch(() => {})
     void cleanup()
     if (err) rejectPromise?.(err)
     else resolvePromise?.()
@@ -63,7 +65,7 @@ async function nativeSse(spec: Awaited<ReturnType<typeof buildAiRequest>>, handl
     }
     if (e.id !== activeId) return
     if (e.data !== undefined) handlers.onData(e.data)
-    else if (e.status !== undefined) finish(new AIError(httpErrorHint(e.status), `HTTP ${e.status}：${e.message ?? ''}`))
+    else if (e.status !== undefined) finish(new AIError(httpErrorHint(e.status), `HTTP ${e.status}：${e.message ?? ''}`, false, e.status))
     else finish(new AIError('流式连接失败，请检查网络或改用非流式生成', e.message))
   }
   return new Promise<void>((resolve, reject) => {
@@ -108,7 +110,7 @@ async function webSse(spec: Awaited<ReturnType<typeof buildAiRequest>>, handlers
     })
     if (!res.ok) {
       const text = await res.text().catch(() => '')
-      throw new AIError(httpErrorHint(res.status), `HTTP ${res.status}：${text.slice(0, 500)}`)
+      throw new AIError(httpErrorHint(res.status), `HTTP ${res.status}：${text.slice(0, 500)}`, false, res.status)
     }
     if (!res.body) throw new AIError('当前环境不支持流式读取，请关闭「流式生成」后重试')
     const reader = res.body.getReader()
@@ -189,9 +191,10 @@ export async function chatStream(
       try {
         const consume = (data: string) => {
           const parsed = parseSseData(data)
+          // finish_reason 常与空 delta 同包到达，必须先记录再判内容，否则截断检测失效
+          if (parsed.finishReason) finishReason = parsed.finishReason
           if (!parsed.content) return
           full += parsed.content
-          if (parsed.finishReason) finishReason = parsed.finishReason
           onChunk(full)
         }
         const handlers: SseHandlers = {
@@ -243,18 +246,45 @@ export function createJsonFieldReader(field: string): (fullText: string) => stri
   const key = `"${field}"`
   let phase: 'search' | 'afterKey' | 'beforeValue' | 'value' | 'done' = 'search'
   let pos = 0
+  // 查找阶段维护引号状态：只在 JSON 字符串之外匹配目标键，避免正文里出现 `"field"` 字样时被误读
+  let scanPos = 0
+  let scanInString = false
+  let scanEscape = false
+  const backToSearch = (from: number) => {
+    phase = 'search'
+    pos = from
+    scanPos = from
+    scanInString = false
+    scanEscape = false
+  }
   let out = ''
   let escape = false
   let unicode: { digits: string; need: number } | null = null
   return (fullText: string) => {
     if (phase === 'done') return out
     if (phase === 'search') {
-      const found = fullText.indexOf(key, pos)
+      let found = -1
+      for (let i = scanPos; i < fullText.length; i++) {
+        const ch = fullText[i]
+        if (scanInString) {
+          if (scanEscape) scanEscape = false
+          else if (ch === '\\') scanEscape = true
+          else if (ch === '"') scanInString = false
+        } else if (fullText.startsWith(key, i)) {
+          found = i
+          break
+        } else if (ch === '"') {
+          scanInString = true
+        }
+      }
       if (found < 0) {
-        pos = Math.max(0, fullText.length - key.length)
+        scanPos = fullText.length
         return out
       }
       pos = found + key.length
+      scanPos = pos
+      scanInString = false
+      scanEscape = false
       phase = 'afterKey'
     }
     if (phase === 'afterKey') {
@@ -262,8 +292,7 @@ export function createJsonFieldReader(field: string): (fullText: string) => stri
       while (pos < fullText.length && /\s/.test(fullText[pos])) pos++
       if (pos >= fullText.length) return out
       if (fullText[pos] !== ':') {
-        phase = 'search'
-        pos++
+        backToSearch(pos + 1)
         return out
       }
       pos++
@@ -273,8 +302,7 @@ export function createJsonFieldReader(field: string): (fullText: string) => stri
       while (pos < fullText.length && /\s/.test(fullText[pos])) pos++
       if (pos >= fullText.length) return out
       if (fullText[pos] !== '"') {
-        phase = 'search'
-        pos++
+        backToSearch(pos + 1)
         return out
       }
       pos++
@@ -348,6 +376,8 @@ export async function requestJsonWithStream(
   } catch (e) {
     // 截断由业务层的 split 恢复流程接管，不能在这里重发请求
     if (e instanceof AIError && e.truncated) throw e
+    // 4xx 是 Key/模型/参数配置错误，回退普通请求只会重复计费且结果相同，直接抛出
+    if (e instanceof AIError && e.status !== undefined && e.status >= 400 && e.status < 500) throw e
     // 流式通道不可用（服务商不支持 SSE / 网络异常）时退回普通请求，保证剧情正常推进
     console.warn('[ai] 流式请求失败，退回普通请求', e)
     const text = await chat(messages, config, opts)

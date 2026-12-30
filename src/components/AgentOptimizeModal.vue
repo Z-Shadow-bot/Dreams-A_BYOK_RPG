@@ -65,7 +65,7 @@ async function apply() {
   if (!draft.value.trim()) return
   await ma.updateAgent(props.charId, {
     privatePersona: draft.value.trim(),
-    ...(knownLore.value.length ? { knownLore: knownLore.value } : {}),
+    knownLore: knownLore.value, // 允许清空白名单
   })
   emit('applied')
   emit('close')

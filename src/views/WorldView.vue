@@ -444,7 +444,10 @@ async function saveEdit() {
     return
   }
   const lorebook: LoreEntry[] = []
+  const origBook = worldStore.worlds.find((x) => x.id === editId.value)?.lorebook ?? []
+  const origById = new Map(origBook.map((e) => [e.id, e]))
   for (const r of editLorebook.value) {
+    const orig = origById.get(r.id)
     const isChar = r.isCharacter === true
     const isLoc = r.isLocation === true
     const persona = r.persona.trim()
@@ -492,7 +495,8 @@ async function saveEdit() {
       memory: isChar ? (memory || undefined) : undefined,
       setting: isLoc ? (finalSetting || undefined) : undefined,
       event: isLoc ? (event || undefined) : undefined,
-      migrated: dual ? true : undefined,
+      summary: orig?.summary, // 压缩产生的历史摘要不在编辑器中展示，保存时须保留
+      migrated: dual ? true : orig?.migrated,
       access,
       required: r.required,
       fixed: r.fixed === true ? true : undefined,
@@ -574,9 +578,17 @@ async function doImportDlc() {
     const zipBytes = await pickZipFile()
     const parsed = parseDlcZip(zipBytes)
     const m = parsed.manifest
-    // 检测同名 DLC 世界（模式统一在「开始冒险」时选用，这里只按名字+dlcId 判同世界）：
-    // 若已存在，询问用户更新现有世界（保留存档）还是新建
-    const existing = worldStore.worlds.find((w) => w.name === m.world.name && w.dlcId)
+    // 识别同一 DLC 世界：优先用清单里的稳定 dlcId；旧版 DLC 无 dlcId 时按世界名或 BGM 映射识别，
+    // 避免玩家改名世界后重新导入同名 DLC 时变成新建并重复占用音频存储
+    const sameBgm = (a?: Record<string, string>, b?: Record<string, string>) => {
+      if (!a || !b) return false
+      const ak = Object.keys(a).sort().join('|')
+      const bk = Object.keys(b).sort().join('|')
+      return ak.length > 0 && ak === bk
+    }
+    const existing =
+      (m.dlcId ? worldStore.worlds.find((w) => w.dlcId === m.dlcId) : undefined) ??
+      worldStore.worlds.find((w) => !!w.dlcId && (w.name === m.world.name || sameBgm(w.bgm, parsed.bgm)))
     if (existing) {
       const update = window.confirm(
         `已存在同名世界「${m.world.name}」。\n\n确定 = 更新该世界的设定与 BGM，保留当前冒险存档\n取消 = 创建全新世界`,
@@ -626,7 +638,7 @@ async function doImportDlc() {
         return
       }
     }
-    const dlcId = createId()
+    const dlcId = m.dlcId || createId()
     await persistDlcAudio(dlcId, parsed.bgmBytes)
     try {
       const world = await worldStore.createDlcWorld(

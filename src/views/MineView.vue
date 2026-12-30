@@ -137,6 +137,7 @@ async function switchProfile(id: string) {
   form.narrationMin = settings.config.narrationMin ?? 200
   form.narrationMax = settings.config.narrationMax ?? 500
   form.deepThink = settings.config.deepThink ?? false
+  form.webSearch = settings.config.webSearch ?? false
   apiKey.value = key
   saved.value = true
   setTimeout(() => (saved.value = false), 2000)

@@ -17,6 +17,9 @@ function openDb(): Promise<IDBDatabase> {
     req.onsuccess = () => resolve(req.result)
     req.onerror = () => reject(req.error)
   })
+  dbPromise.catch(() => {
+    dbPromise = null
+  })
   return dbPromise
 }
 

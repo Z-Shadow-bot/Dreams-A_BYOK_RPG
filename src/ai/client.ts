@@ -15,11 +15,13 @@ export function normalizeBaseUrl(baseUrl: string): string {
 export class AIError extends Error {
   detail?: string
   truncated?: boolean // 是否为输出被截断（可触发自动降级重试）
-  constructor(message: string, detail?: string, truncated?: boolean) {
+  status?: number // HTTP 状态码（用于区分 4xx 配置错误，避免流式回退重复计费）
+  constructor(message: string, detail?: string, truncated?: boolean, status?: number) {
     super(message)
     this.name = 'AIError'
     this.detail = detail
     this.truncated = truncated
+    this.status = status
   }
 }
 
@@ -189,12 +191,15 @@ export function extractJson(text: string): unknown {
 }
 
 // 根据「深度思考」开关与模型名称，为请求追加各服务商的思考/推理参数。
-// 关闭时：DeepSeek 默认开启思考（content 可能为空），显式关闭以直接输出最终回答。
+// 关闭时：对默认开启思考的服务商显式关闭，避免 content 为空或响应变慢；
+// OpenAI o/GPT-5 系列跨版本没有统一的关闭参数，保持服务端默认（不追加 reasoning_effort）。
 // 开启时：按模型关键词匹配，追加对应服务商的思考模式参数。
 function applyThinking(payload: Record<string, unknown>, model: string, deepThink: boolean): void {
   const m = model.toLowerCase()
   if (!deepThink) {
-    if (/deepseek/i.test(m)) payload.thinking = { type: 'disabled' }
+    if (/deepseek|glm/i.test(m)) payload.thinking = { type: 'disabled' }
+    else if (/qwen/i.test(m)) payload.enable_thinking = false
+    else if (/gemini/i.test(m)) payload.reasoning_effort = 'none'
     return
   }
   let applied = false
@@ -363,7 +368,7 @@ export async function chat(
         errBody = String(response.data)
       }
       if (errBody.length > 500) errBody = errBody.slice(0, 500) + '…'
-      throw new AIError(httpErrorHint(response.status), `HTTP ${response.status}：${errBody}`)
+      throw new AIError(httpErrorHint(response.status), `HTTP ${response.status}：${errBody}`, false, response.status)
     }
 
     const data = response.data as {
@@ -382,17 +387,19 @@ export async function chat(
     const choice = data?.choices?.[0]
     const msg = choice?.message
     const content = msg?.content?.trim()
-    if (!content) {
-      throw new AIError(
-        'AI 没有返回内容，可能是被内容安全策略拦截或模型异常，请稍后重试或更换模型',
-        `choices 为空或 content 为空（finish_reason=${choice?.finish_reason ?? '无'}）`,
-      )
-    }
+    // 先判截断：思考型/异常模型可能在 finish_reason=length 时返回空 content，
+    // 若先判空内容会丢失 truncated 标记，导致拆分恢复流程不会触发
     if (choice?.finish_reason === 'length') {
       throw new AIError(
         'AI 的输出超出了模型自身上限而被截断，即将自动重试',
         'finish_reason=length',
         true,
+      )
+    }
+    if (!content) {
+      throw new AIError(
+        'AI 没有返回内容，可能是被内容安全策略拦截或模型异常，请稍后重试或更换模型',
+        `choices 为空或 content 为空（finish_reason=${choice?.finish_reason ?? '无'}）`,
       )
     }
     console.log(`[ai] chat完成: elapsed=${Math.round((Date.now() - startedAt) / 1000)}s len=${content.length}`)

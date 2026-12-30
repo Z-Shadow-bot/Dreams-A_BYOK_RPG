@@ -7,6 +7,9 @@ import {
   putAgent,
   deleteAgent,
   listMessages,
+  listRecentMessages,
+  listMessagesBefore,
+  countMessages,
   putMessage,
   replaceMessages,
   listMaSnapshots,
@@ -39,6 +42,9 @@ import { useWorldStore } from './world'
 import { useSettingsStore } from './settings'
 
 const DAY_MINUTES = 1440
+
+// 消息窗口大小：内存与视图只保留最近 N 条，更早的按需向上加载（每次 N 条）
+export const MA_MSG_WINDOW = 100
 
 // 深拷贝为纯 JSON：剥离 Pinia/Vue 的 reactive Proxy，避免 IndexedDB structured clone 报错
 function clone<T>(v: T): T {
@@ -105,6 +111,8 @@ export const useMaStore = defineStore('multiagent', {
     ma: null as MaState | null,
     agents: [] as AgentState[],
     messages: [] as StoryMessage[],
+    msgTotal: 0, // 该世界消息总条数（数据库真值；messages 只是最近 MA_MSG_WINDOW 条的窗口）
+    historyLoading: false, // 正在向上加载更早的历史
     loading: false,
     turnLoading: false,
     error: null as string | null,
@@ -137,6 +145,10 @@ export const useMaStore = defineStore('multiagent', {
     },
     agentOf(state) {
       return (charId: string): AgentState | null => state.agents.find((a) => a.charId === charId) ?? null
+    },
+    // 是否还有更早的消息未加载（决定要不要显示「点击加载更多」）
+    hasMoreHistory(state): boolean {
+      return state.msgTotal > state.messages.length
     },
   },
   actions: {
@@ -172,7 +184,7 @@ export const useMaStore = defineStore('multiagent', {
         this.worldId = worldId
         this.ma = ma
         this.agents = await listAgents(worldId)
-        this.messages = await listMessages(worldId)
+        await this.loadWindow()
         this.snapshots = await listMaSnapshots(worldId)
         this.turnId = this.snapshots[this.snapshots.length - 1]?.turnId ?? ''
         await this.ensureSystemAgents()
@@ -295,6 +307,44 @@ export const useMaStore = defineStore('multiagent', {
     },
 
     // ===== 消息流 =====
+    // 重设消息窗口：只读数据库里最近 MA_MSG_WINDOW 条（打开冒险、每轮生成结束后调用）
+    async loadWindow() {
+      const worldId = this.worldId
+      if (!worldId) return
+      this.messages = await listRecentMessages(worldId, MA_MSG_WINDOW)
+      await this.refreshTotal()
+    },
+
+    // 同步真实总条数（窗口化后 messages.length 不再等于总条数）
+    async refreshTotal() {
+      const worldId = this.worldId
+      if (!worldId) return
+      this.msgTotal = await countMessages(worldId)
+    },
+
+    // 窗口超出上限时只保留最近 N 条（更早的仍留在数据库，可再向上加载）
+    trimWindow() {
+      if (this.messages.length > MA_MSG_WINDOW) this.messages = this.messages.slice(-MA_MSG_WINDOW)
+    },
+
+    // 向上加载更早的一页历史；返回实际加载条数
+    // 注意：加载后窗口会临时超过 MA_MSG_WINDOW，下一次生成结束时才重新收窄
+    async loadMoreHistory(limit = MA_MSG_WINDOW): Promise<number> {
+      const worldId = this.worldId
+      if (!worldId || this.messages.length === 0 || this.historyLoading) return 0
+      const first = this.messages[0].seq
+      if (first <= 0) return 0
+      this.historyLoading = true
+      try {
+        const older = await listMessagesBefore(worldId, first, limit)
+        if (older.length === 0) return 0
+        this.messages = [...older, ...this.messages].sort((a, b) => a.seq - b.seq)
+        return older.length
+      } finally {
+        this.historyLoading = false
+      }
+    },
+
     getNextSeq(): number {
       return this.messages.reduce((m, x) => Math.max(m, x.seq), -1) + 1
     },
@@ -309,13 +359,16 @@ export const useMaStore = defineStore('multiagent', {
       await putMessage(msg)
       this.messages.push(msg)
       this.messages.sort((a, b) => a.seq - b.seq)
+      // 每轮生成后窗口固定为最近 N 条
+      this.trimWindow()
+      await this.refreshTotal()
       return msg
     },
 
     // 重新加载消息（回退/导入后）
     async reloadMessages() {
       if (!this.worldId) return
-      this.messages = await listMessages(this.worldId)
+      await this.loadWindow()
     },
 
     // ===== 按消息快照（长按回退/改写）=====
@@ -356,6 +409,14 @@ export const useMaStore = defineStore('multiagent', {
       const wid = worldId ?? this.worldId
       if (wid) await clearMaSnapshots(wid)
       if (!worldId || worldId === this.worldId) this.snapshots = []
+    },
+
+    // 冒险导入：写入快照并按当前设置裁剪
+    async importSnapshots(snaps: MaMessageSnapshot[]) {
+      for (const s of snaps) await putMaSnapshot(s)
+      this.snapshots = [...snaps].sort((a, b) => a.seq - b.seq)
+      this.turnId = this.snapshots[this.snapshots.length - 1]?.turnId ?? ''
+      await this.pruneSnapshots()
     },
 
     // 在每条消息写入前的第一个写操作之前拍快照
@@ -400,7 +461,9 @@ export const useMaStore = defineStore('multiagent', {
     async rollbackToSnapshot(seq: number): Promise<SaveData | undefined> {
       const snap = this.snapshots.find((s) => s.seq === seq)
       if (!snap || !this.worldId) return undefined
-      const keep = this.messages.filter((m) => m.seq < seq)
+      // 内存只有最近一窗消息，落盘要用数据库全量（否则会误删更早的历史）
+      const all = await listMessages(this.worldId)
+      const keep = all.filter((m) => m.seq < seq)
       const save = await this.applySnapshot(snap, keep)
       await deleteMaSnapshotsFrom(this.worldId, seq)
       this.snapshots = this.snapshots.filter((s) => s.seq < seq)
@@ -423,13 +486,32 @@ export const useMaStore = defineStore('multiagent', {
       if (!trimmed) return { ok: false }
       this.turnLoading = true
       this.error = null
+      // 备份内存状态：AI 改写失败时完整恢复，保证原消息与快照绝不丢失
+      const backup = {
+        ma: this.ma ? clone(this.ma) : null,
+        agents: clone(this.agents),
+        messages: clone(this.messages),
+        snapshots: clone(this.snapshots),
+        snapshotSave: this.snapshotSave ? clone(this.snapshotSave) : undefined,
+        turnId: this.turnId,
+        lorebook: world.lorebook ? clone(world.lorebook) : undefined,
+      }
+      const restoreMemory = () => {
+        this.ma = backup.ma
+        this.agents = backup.agents
+        this.messages = backup.messages
+        this.snapshots = backup.snapshots
+        this.snapshotSave = backup.snapshotSave
+        this.turnId = backup.turnId
+        world.lorebook = backup.lorebook
+      }
       try {
-        // 1. 回退到该消息之前，裁掉失效快照
-        const save = await this.applySnapshot(snap, this.messages.filter((m) => m.seq < seq))
-        await onRestoreSave?.(save)
-        await deleteMaSnapshotsFrom(worldId, seq)
-        this.snapshots = this.snapshots.filter((s) => s.seq < seq)
-        await this.captureMessageSnapshot() // 改写前的状态（seq）
+        // 1. 仅在内存中回退到该消息之前，用于构造改写提示；落盘留到 AI 成功之后
+        this.ma = clone(snap.ma)
+        this.agents = clone(snap.agents)
+        this.messages = this.messages.filter((m) => m.seq < seq)
+        this.snapshotSave = snap.save ? clone(snap.save) : undefined
+        if (snap.lorebook !== undefined) world.lorebook = clone(snap.lorebook)
 
         // 2. 按消息类型做一次改写调用（路人与玩家输入无需调用 AI）
         const ma = this.ma
@@ -498,7 +580,15 @@ export const useMaStore = defineStore('multiagent', {
           }
         }
 
-        // 3. 以原 seq 写入改写后的消息（knows 沿用原值）
+        // 3. AI 成功后才落盘回退并裁掉失效快照（keep 用数据库全量，避免丢掉窗口外的历史）
+        const allForKeep = await listMessages(worldId)
+        const save = await this.applySnapshot(snap, allForKeep.filter((m) => m.seq < seq))
+        await onRestoreSave?.(save)
+        await deleteMaSnapshotsFrom(worldId, seq)
+        this.snapshots = this.snapshots.filter((s) => s.seq < seq)
+        await this.captureMessageSnapshot() // 改写前的状态（seq）
+
+        // 4. 以原 seq 写入改写后的消息（knows 沿用原值）
         const newMsg = await this.appendMessage({
           worldId,
           speakerId: msg.speakerId,
@@ -512,7 +602,7 @@ export const useMaStore = defineStore('multiagent', {
           seq,
         })
 
-        // 4. 同步该消息负责的存储层
+        // 5. 同步该消息负责的存储层
         if (narratorRes) {
           await this.applyNarratorEffects(narratorRes, world, expired, newMsg.seq)
         } else if (actorRes) {
@@ -532,6 +622,7 @@ export const useMaStore = defineStore('multiagent', {
         await this.captureMessageSnapshot() // 改写后消息之前（seq+1）
         return { ok: true, save }
       } catch (e) {
+        restoreMemory()
         this.error = errorMessage(e, useSettingsStore().devMode)
         return { ok: false }
       } finally {
@@ -947,7 +1038,10 @@ export const useMaStore = defineStore('multiagent', {
           combatStart: res.combatStart,
           combatEnd: res.combatEnd,
         }
-      } catch {
+      } catch (e) {
+        // 不静默吞掉 API 错误：调度失败时既提示用户，也保留本地打分兜底
+        console.error('[ma] 导演调用失败，回退本地打分', e)
+        this.error = errorMessage(e, useSettingsStore().devMode)
         const fallback = restricted?.[0] ?? this.rankCandidates()[0]?.id ?? CROWD_ID
         return { next: fallback }
       }
@@ -1388,6 +1482,9 @@ export const useMaStore = defineStore('multiagent', {
       this.ma = maState
       this.agents = [...agents]
       this.messages = [...messages].sort((a, b) => a.seq - b.seq)
+      // 落盘是全量，内存只保留最近一窗
+      this.trimWindow()
+      await this.refreshTotal()
       this.streamBubble = null
       this.pendingPlayer = false
       this.currentOptions = []
@@ -1411,6 +1508,7 @@ export const useMaStore = defineStore('multiagent', {
       this.ma = null
       this.agents = []
       this.messages = []
+      this.msgTotal = 0
       this.streamBubble = null
       this.pendingPlayer = false
       this.currentOptions = []
@@ -1422,7 +1520,7 @@ export const useMaStore = defineStore('multiagent', {
     async seedOpening(input: { worldId: string; playerInput: string; narration: string; playerProfile: string }) {
       const ma = this.ma
       if (!ma) return
-      if (this.messages.length > 0) return // 已有剧情，不重复播种
+      if (this.messages.length > 0 || this.msgTotal > 0) return // 已有剧情，不重复播种
       await this.beginTurn(this.snapshotSave)
       if (input.playerInput.trim()) {
         await this.captureMessageSnapshot()

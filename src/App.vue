@@ -61,7 +61,7 @@ onMounted(async () => {
 
 <template>
   <div class="app">
-    <div v-if="adventure.loading && adventure.hasAdventure" class="loading-banner">
+    <div v-if="adventure.loading" class="loading-banner">
       <span class="loading-spinner"></span>
       <span class="loading-text">正在生成…</span>
       <span v-if="loadingSeconds >= 1" class="loading-elapsed">{{ loadingSeconds }}s</span>

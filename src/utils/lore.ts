@@ -1,4 +1,5 @@
-import type { LoreEntry } from '@/types'
+import { createId } from '@/types'
+import type { LoreAccess, LoreEntry } from '@/types'
 
 // ===== 双字段条目（人物 / 地点）=====
 // 人物：persona（设定）+ memory（记忆）
@@ -48,6 +49,61 @@ export function migrateLorebook(list?: LoreEntry[] | null): LoreEntry[] | undefi
     return n
   })
   return changed ? out : list
+}
+
+// 无损归一化来自 DLC / 世界导出 / 冒险导出的世界书条目。
+// 保留双字段（persona/memory/setting/event）、summary、access、aliases、links、lastVisitedTime 等全部持久化字段，
+// 仅剔除运行时增量字段（remove/append* 等）与空条目；再按旧档规则做双字段迁移。
+// preserveId：冒险导入时保留原始 id，使世界书 isCharacter id 与消息 speakerId / presence / 快照引用保持一致。
+export function normalizeExternalLorebook(raw: unknown, opts: { preserveId?: boolean } = {}): LoreEntry[] {
+  if (!Array.isArray(raw)) return []
+  const s = (v: unknown) => (typeof v === 'string' ? v.trim() : '')
+  const list = (v: unknown): string[] | undefined => {
+    if (!Array.isArray(v)) return undefined
+    const arr = v.filter((x): x is string => typeof x === 'string').map((x) => x.trim()).filter(Boolean)
+    return arr.length > 0 ? arr : undefined
+  }
+  const out: LoreEntry[] = []
+  for (const item of raw) {
+    const e = (item ?? {}) as Record<string, unknown>
+    const content = s(e.content)
+    const persona = s(e.persona)
+    const memory = s(e.memory)
+    const setting = s(e.setting)
+    const event = s(e.event)
+    const summary = s(e.summary)
+    // 双字段条目的 content 是只读备份，可能为空；不能用 content 判空
+    if (!content && !persona && !memory && !setting && !event && !summary) continue
+    const acc = e.access as Record<string, unknown> | undefined
+    const mode = acc && typeof acc === 'object' ? acc.mode : undefined
+    const access: LoreAccess | undefined =
+      mode === 'public' || mode === 'secret' || mode === 'knownBy'
+        ? { mode, who: list(acc?.who) }
+        : undefined
+    const entry: LoreEntry = {
+      id: opts.preserveId && s(e.id) ? s(e.id) : createId(),
+      title: s(e.title) || undefined,
+      aliases: list(e.aliases),
+      tags: list(e.tags) ?? [],
+      content,
+      persona: persona || undefined,
+      memory: memory || undefined,
+      setting: setting || undefined,
+      event: event || undefined,
+      summary: summary || undefined,
+      migrated: e.migrated === true ? true : undefined,
+      access,
+      required: e.required === true ? true : undefined,
+      fixed: e.fixed === true ? true : undefined,
+      links: list(e.links),
+      hidden: e.hidden === true ? true : undefined,
+      isLocation: e.isLocation === true ? true : undefined,
+      isCharacter: e.isCharacter === true ? true : undefined,
+      lastVisitedTime: s(e.lastVisitedTime) || undefined,
+    }
+    out.push(migrateLoreEntry(entry))
+  }
+  return out
 }
 
 // ===== 展示文本 =====

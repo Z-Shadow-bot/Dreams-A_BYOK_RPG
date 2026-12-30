@@ -376,12 +376,12 @@ export function loreVisibleTo(e: LoreEntry, viewerCharId?: string, knownLore?: s
 }
 
 // 条目的可注入正文。
-// 人物条目：persona（设定）+ memory（记忆）；memory 仅当 viewerCharId 为本人（或未指定=普通模式）时可见。
+// 人物条目：persona（设定）+ memory（记忆）；memory 仅本人、旁白（世界书唯一写入者）或未指定观察者（普通模式）可见。
 export function loreEntryText(e: LoreEntry, viewerCharId?: string): string {
-  // 双字段条目：人物（设定+记忆）/ 地点（设定+事件），"记忆/事件"仅本人可见
+  // 双字段条目：人物（设定+记忆）/ 地点（设定+事件），"记忆/事件"对本人与旁白可见
   if (isDualEntry(e)) {
     const setting = loreSettingText(e)
-    const secondVisible = viewerCharId === undefined || viewerCharId === e.id
+    const secondVisible = viewerCharId === undefined || viewerCharId === NARRATOR_ID || viewerCharId === e.id
     const second = secondVisible ? loreEventText(e) : ''
     const summary = secondVisible ? (e.summary ?? '').trim() : ''
     const label = loreSecondLabel(e)
@@ -469,8 +469,10 @@ export function buildLoreInjection(world: World, context: string, sceneValue?: s
     used += size
   }
   // 关联条目展开（仅一层）：对已选中的条目，按 links（标题）找到对应条目并注入，受预算限制
+  // 必须先过可见性过滤：秘密/白名单条目不能因被公开条目 link 而泄露给不该看的角色
   const byTitle = new Map<string, LoreEntry>()
   for (const e of entries) {
+    if (!loreVisibleTo(e, viewerCharId, knownLore)) continue
     const t = (e.title ?? '').trim()
     if (t) byTitle.set(t, e)
   }

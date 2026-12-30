@@ -300,6 +300,58 @@ export async function listMessages(worldId: string, fromSeq = 0): Promise<StoryM
   return arr.sort((a, b) => a.seq - b.seq)
 }
 
+// 只取最近 limit 条（按 seq 升序返回）：多智能体消息窗口的初始/重设读取
+export async function listRecentMessages(worldId: string, limit: number): Promise<StoryMessage[]> {
+  if (limit <= 0) return []
+  const arr = await withStore<StoryMessage[]>(STORES.messages, 'readonly', (s) => {
+    return new Promise<StoryMessage[]>((resolve, reject) => {
+      const out: StoryMessage[] = []
+      const idx = s.index('worldId_seq')
+      const range = IDBKeyRange.bound([worldId, 0], [worldId, Number.MAX_SAFE_INTEGER])
+      const cur = idx.openCursor(range, 'prev')
+      cur.onsuccess = () => {
+        const c = cur.result
+        if (!c || out.length >= limit) {
+          resolve(out)
+          return
+        }
+        out.push(c.value as StoryMessage)
+        c.continue()
+      }
+      cur.onerror = () => reject(cur.error)
+    })
+  })
+  return arr.sort((a, b) => a.seq - b.seq)
+}
+
+// 取 seq < beforeSeq 的最近 limit 条（按 seq 升序返回）；limit<=0 表示不限条数
+export async function listMessagesBefore(
+  worldId: string,
+  beforeSeq: number,
+  limit = 0,
+): Promise<StoryMessage[]> {
+  if (beforeSeq <= 0) return []
+  const arr = await withStore<StoryMessage[]>(STORES.messages, 'readonly', (s) => {
+    return new Promise<StoryMessage[]>((resolve, reject) => {
+      const out: StoryMessage[] = []
+      const idx = s.index('worldId_seq')
+      const range = IDBKeyRange.bound([worldId, 0], [worldId, beforeSeq - 1])
+      const cur = idx.openCursor(range, 'prev')
+      cur.onsuccess = () => {
+        const c = cur.result
+        if (!c || (limit > 0 && out.length >= limit)) {
+          resolve(out)
+          return
+        }
+        out.push(c.value as StoryMessage)
+        c.continue()
+      }
+      cur.onerror = () => reject(cur.error)
+    })
+  })
+  return arr.sort((a, b) => a.seq - b.seq)
+}
+
 export async function countMessages(worldId: string): Promise<number> {
   const arr = await withStore<number>(STORES.messages, 'readonly', (s) => req(s.index('worldId').count(worldId)))
   return arr

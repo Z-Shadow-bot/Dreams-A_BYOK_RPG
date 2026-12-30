@@ -12,6 +12,9 @@ import {
   listSavePoints,
   putSavePoint,
   deleteSavePoint,
+  listMaSnapshots,
+  countMessages,
+  listMessages,
 } from '@/db'
 import {
   generateAction,
@@ -21,12 +24,12 @@ import {
   ensureOptions,
   compressLoreEntry,
 } from '@/ai/service'
-import { mergeLoreUpdates } from '@/utils/lore'
+import { loreEntryDisplayText, mergeLoreUpdates } from '@/utils/lore'
 import { parseSpecialCommands, addBanned, tickBanned, bannedPrompt, purgeInstruction, onceInstruction } from '@/utils/commands'
 import { compressDualEntries } from '@/ai/loreCompress'
 import { errorMessage } from '@/ai/client'
 import { createId } from '@/types'
-import type { SaveData, StoryPage, SavePoint, WorldState, PanelField, LoreEntry, PresetCharacter, MaState, AgentState, StoryMessage, BannedEvent } from '@/types'
+import type { SaveData, StoryPage, SavePoint, WorldState, World, PanelField, LoreEntry, PresetCharacter, MaState, AgentState, StoryMessage, MaMessageSnapshot, BannedEvent } from '@/types'
 import { useSettingsStore } from './settings'
 import { useWorldStore, normalizeImportedLorebook } from './world'
 import { useMaStore } from './multiagent'
@@ -43,11 +46,12 @@ const PENDING_KEY = 'dreams_pending_request'
 
 interface PendingRequest {
   worldId: string
-  mode: 'start' | 'action'
+  mode: 'start' | 'action' | 'ma'
   input: string
   opts?: { summarize?: boolean; expand?: boolean }
   hiddenPreset?: string
   startedAt: number
+  messageCount?: number // 多智能体：发请求时的消息条数，用于判断请求是否实际完成
 }
 
 function savePendingRequest(req: PendingRequest): void {
@@ -130,7 +134,7 @@ export const useAdventureStore = defineStore('adventure', {
     error: null as string | null,
     opened: false,
     lastInput: null as string | null,
-    lastMode: null as 'start' | 'action' | null,
+    lastMode: null as 'start' | 'action' | 'ma' | null,
     lastStartOpts: null as { summarize?: boolean; expand?: boolean } | null,
     lastHiddenPreset: null as string | undefined | null,
     eggBgmPending: null as string | null,
@@ -141,6 +145,8 @@ export const useAdventureStore = defineStore('adventure', {
       pages: StoryPage[]
       currentIndex: number
       lorebook: LoreEntry[] | null
+      bannedEvents?: BannedEvent[]
+      npcSurpriseCounter?: number
     },
     bannedEvents: [] as BannedEvent[], // 普通模式的「终止事件」禁令（倒计时）
     recoveryNote: null as string | null, // 截断自动降级时展示的提示文案
@@ -227,8 +233,12 @@ export const useAdventureStore = defineStore('adventure', {
       // 且状态未在请求之后更新过，说明请求被进程杀死中断，提示用户重试
       const pending = loadPendingRequest()
       if (pending && pending.worldId === worldId) {
-        const stateUpdatedAt = state?.updatedAt ?? 0
-        if (stateUpdatedAt > pending.startedAt) {
+        // 多智能体不能用 maState.updatedAt（进拍时就会写盘），改用消息数判断是否有产出
+        const succeeded =
+          pending.mode === 'ma'
+            ? (await countMessages(worldId)) > (pending.messageCount ?? 0)
+            : (state?.updatedAt ?? 0) > pending.startedAt
+        if (succeeded) {
           // 状态在请求开始之后更新过 → 请求已成功，只是没来得及清除标记
           clearPendingRequest()
         } else {
@@ -244,6 +254,14 @@ export const useAdventureStore = defineStore('adventure', {
         }
       }
       this.opened = true
+    },
+    // 多智能体请求标记（与 normal 模式共用后台中断检测）
+    markPendingMa(input: string, messageCount: number): void {
+      if (!this.worldId) return
+      savePendingRequest({ worldId: this.worldId, mode: 'ma', input, startedAt: Date.now(), messageCount })
+    },
+    clearPendingRequestMarker(): void {
+      clearPendingRequest()
     },
     async persistState() {
       if (!this.worldId) return
@@ -306,22 +324,21 @@ export const useAdventureStore = defineStore('adventure', {
           const next = characterInput[prefix.length]
           return !next || next === '。' || next === '.' || next === ' ' || next === '\n' || next === '\t'
         })
+        // 彩蛋设定：双字段条目要用 loreEntryDisplayText（persona/setting + memory/event），不能读只读备份 content
+        // 先从生成用的世界副本中剔除该条目，但仅在开局成功后才落盘删除，避免请求失败导致彩蛋永久消失
+        const genWorld: World = eggEntry
+          ? { ...world, lorebook: (world.lorebook ?? []).filter((e) => e.id !== eggEntry.id) }
+          : world
         if (eggEntry) {
           const name = (eggEntry.title ?? '').trim()
           const prefix = `扮演${name}`
-          const after = characterInput.slice(prefix.length)
-          const extra = after.replace(/^[。.\s]+/, '').trim()
-          actualInput = extra ? `${eggEntry.content}\n\n【玩家补充】${extra}` : eggEntry.content
-          const newLorebook = (world.lorebook ?? []).filter((e) => e.id !== eggEntry.id)
-          await useWorldStore().updateWorld(worldId, { lorebook: newLorebook })
-          if (this.worldId !== worldId) return
-          const bgmTag = (eggEntry.tags ?? []).find((t) => t.startsWith('eggBgm:'))
-          if (bgmTag) this.eggBgmPending = bgmTag.slice('eggBgm:'.length)
+          const extra = characterInput.slice(prefix.length).replace(/^[。.\s]+/, '').trim()
+          const eggText = loreEntryDisplayText(eggEntry)
+          actualInput = extra ? `${eggText}\n\n【玩家补充】${extra}` : eggText
         }
-        const freshWorld = useWorldStore().currentWorld ?? world
         const config = useSettingsStore().config
         const result = await generateCharacter(
-          freshWorld,
+          genWorld,
           actualInput,
           config,
           opts,
@@ -330,6 +347,13 @@ export const useAdventureStore = defineStore('adventure', {
           this.onStreamNarration,
         )
         if (this.worldId !== worldId) return
+        if (eggEntry) {
+          await useWorldStore().updateWorld(worldId, { lorebook: genWorld.lorebook })
+          if (this.worldId !== worldId) return
+          const bgmTag = (eggEntry.tags ?? []).find((t) => t.startsWith('eggBgm:'))
+          if (bgmTag) this.eggBgmPending = bgmTag.slice('eggBgm:'.length)
+        }
+        const freshWorld = useWorldStore().currentWorld ?? genWorld
         result.options = await ensureOptions(result.options, result.narration, config, useSettingsStore().optionFallback)
         await deletePagesFrom(worldId, -1)
         if (this.worldId !== worldId) return
@@ -384,14 +408,15 @@ export const useAdventureStore = defineStore('adventure', {
         }
       }
       // 特殊指令：本地剥离，不进入叙事文本；「终止事件」写入倒计时禁令，其余为一次性指示
+      // 禁令、随机 NPC 计数与改写标记都只在生成成功后提交，失败时保留原状以便直接重试
       const parsed = parseSpecialCommands(input)
       const bans = parsed.commands.filter((c) => c.type === 'terminate').map((c) => c.arg).filter((x) => !!x)
       const once = parsed.commands.filter((c) => c.type !== 'terminate')
-      this.bannedEvents = tickBanned(this.bannedEvents ?? [])
-      for (const b of bans) this.bannedEvents = addBanned(this.bannedEvents, b)
+      let effectiveBans = tickBanned(this.bannedEvents ?? [])
+      for (const b of bans) effectiveBans = addBanned(effectiveBans, b)
       const effectiveInput = parsed.text || (parsed.commands.length > 0 ? '（我沉默片刻。）' : '')
       if (!effectiveInput) return
-      const extraInstruction = [bannedPrompt(this.bannedEvents), purgeInstruction(bans), onceInstruction(once)]
+      const extraInstruction = [bannedPrompt(effectiveBans), purgeInstruction(bans), onceInstruction(once)]
         .filter((x) => !!x)
         .join('\n\n')
 
@@ -404,6 +429,8 @@ export const useAdventureStore = defineStore('adventure', {
         pages: clone(this.pages),
         currentIndex: this.currentIndex,
         lorebook: world && Array.isArray(world.lorebook) ? clone(world.lorebook) : null,
+        bannedEvents: clone(this.bannedEvents ?? []),
+        npcSurpriseCounter: this.npcSurpriseCounter,
       }
       this.loading = true
       this.error = null
@@ -422,18 +449,15 @@ export const useAdventureStore = defineStore('adventure', {
           : null
         if (latestEdited) {
           actionInput = `【玩家已改写上一轮叙事，请以此改写版为准，先在 patchSave/loreUpdates 中校正存档与世界书，再推进剧情】\n${effectiveInput}`
-          // 清除改写标记，避免每轮重复
-          const cleared = { ...latestEdited, edited: undefined }
-          this.pages[this.pages.length - 1] = cleared
-          await putPage(cleared)
         }
 
-        // 久未见 NPC 随机引入：计数递减，到 0 时随机选一个非活跃人物传入，并重置为 1-10 随机间隔
+        // 久未见 NPC 随机引入：先在本地计算，生成成功后再提交计数
         let unseenNpc: LoreEntry | undefined
-        if (this.npcSurpriseCounter > 0) this.npcSurpriseCounter--
-        if (this.npcSurpriseCounter <= 0) {
+        let nextCounter = this.npcSurpriseCounter
+        if (nextCounter > 0) nextCounter--
+        if (nextCounter <= 0) {
           unseenNpc = pickUnseenNpc(world.lorebook ?? [], this.currentSave?.activeCharacters ?? []) ?? undefined
-          this.npcSurpriseCounter = 1 + Math.floor(Math.random() * 10)
+          nextCounter = 1 + Math.floor(Math.random() * 10)
         }
 
         const result = await generateAction(
@@ -454,6 +478,14 @@ export const useAdventureStore = defineStore('adventure', {
         )
         if (this.worldId !== worldId) return
         result.options = await ensureOptions(result.options, result.narration, config, s.optionFallback)
+        // 生成成功才提交特殊指令的本地副作用与改写标记
+        this.bannedEvents = effectiveBans
+        this.npcSurpriseCounter = nextCounter
+        if (latestEdited) {
+          const cleared = { ...latestEdited, edited: undefined }
+          this.pages[this.pages.length - 1] = cleared
+          await putPage(cleared)
+        }
         // 彩蛋角色出场检测：检查 hidden lorebook 条目对应的角色是否出现在 characters 里
         if (world.lorebook) {
           for (const entry of world.lorebook) {
@@ -505,7 +537,8 @@ export const useAdventureStore = defineStore('adventure', {
         this.compressTouchedLore(worldId, result.loreUpdates).catch(() => {})
       } catch (e) {
         this.error = errorMessage(e, useSettingsStore().devMode)
-        this.pendingRetry = null
+        // 保留 pendingRetry 并落盘：失败后仍可点「重试」或回退到本步之前
+        await this.persistState().catch(() => {})
       } finally {
         this.loading = false
         this.streamNarration = ''
@@ -570,7 +603,8 @@ export const useAdventureStore = defineStore('adventure', {
           maSnap = {
             maState: clone(maStore.ma),
             agents: clone(maStore.agents),
-            messages: clone(maStore.messages),
+            // 内存只保留最近一窗消息，存档点必须用数据库全量
+            messages: await listMessages(this.worldId),
           }
         }
       }
@@ -662,6 +696,11 @@ export const useAdventureStore = defineStore('adventure', {
       }
       await deleteState(worldId)
       if (this.worldId !== worldId) return
+      // 旧冒险的存档点一并清理，避免重新开始后读档串回旧剧情
+      for (const sp of await listSavePoints(worldId)) {
+        await deleteSavePoint(sp.id)
+      }
+      if (this.worldId !== worldId) return
       // 多智能体数据一并清空（消息流、角色私有记忆、时钟与伏笔）
       if (w?.multiAgent) {
         await useMaStore().clearAll()
@@ -682,7 +721,10 @@ export const useAdventureStore = defineStore('adventure', {
       this.lastHiddenPreset = null
       this.eggBgmPending = null
       this.pendingRetry = null
+      this.bannedEvents = []
+      this.npcSurpriseCounter = 0
       this.recoveryNote = null
+      this.loadingEndTime = 0
       this.draftInput = ''
       this.error = null
     },
@@ -690,9 +732,10 @@ export const useAdventureStore = defineStore('adventure', {
       if (!this.lastInput || !this.lastMode || this.loading) return
       if (this.lastMode === 'start') {
         await this.startAdventure(this.lastInput, this.lastStartOpts ?? {}, this.lastHiddenPreset ?? undefined)
-      } else {
+      } else if (this.lastMode === 'action') {
         await this.takeAction(this.lastInput)
       }
+      // mode === 'ma' 由 AdventureView.retryMa() 走多智能体通道
     },
     async rollbackLast(): Promise<string | null> {
       const snap = this.pendingRetry
@@ -707,6 +750,8 @@ export const useAdventureStore = defineStore('adventure', {
       await deletePagesFrom(worldId, snap.currentIndex)
       if (this.worldId !== worldId) return null
       this.currentSave = world ? normalizeSave(snap.save, world.panelSchema) : clone(snap.save)
+      if (snap.bannedEvents !== undefined) this.bannedEvents = clone(snap.bannedEvents)
+      if (snap.npcSurpriseCounter !== undefined) this.npcSurpriseCounter = snap.npcSurpriseCounter
       this.totalPages = await countPages(worldId)
       if (this.worldId !== worldId) return null
       this.currentIndex = this.totalPages > 0 ? Math.min(snap.currentIndex, this.totalPages - 1) : -1
@@ -806,7 +851,7 @@ export const useAdventureStore = defineStore('adventure', {
       const worldId = this.worldId
       if (!world || !this.currentSave || !worldId) return null
       const pages = await listPages(worldId)
-      // 多智能体：附带完整消息流与角色私有状态
+      // 多智能体：附带完整消息流、角色私有状态与按消息快照
       let maPart: Record<string, unknown> = {}
       if (world.multiAgent) {
         const maStore = useMaStore()
@@ -816,7 +861,9 @@ export const useAdventureStore = defineStore('adventure', {
             multiAgent: {
               maState: clone(maStore.ma),
               agents: clone(maStore.agents),
-              messages: clone(maStore.messages),
+              // 导出要完整消息流：内存只有窗口，必须从数据库读全量
+              messages: await listMessages(worldId),
+              snapshots: clone(await listMaSnapshots(worldId)),
             },
           }
         }
@@ -824,6 +871,7 @@ export const useAdventureStore = defineStore('adventure', {
       return {
         type: 'dreams-adventure',
         version: 1,
+        bannedEvents: clone(world.multiAgent ? useMaStore().ma?.bannedEvents ?? [] : this.bannedEvents),
         world: {
           name: world.name,
           worldSetting: world.worldSetting,
@@ -878,7 +926,8 @@ export const useAdventureStore = defineStore('adventure', {
         throw new Error('无效的冒险存档文件：缺少当前存档数据')
       }
 
-      const rawLorebook = Array.isArray(worldData.lorebook) ? normalizeImportedLorebook(worldData.lorebook) : []
+      // 保留条目原始 id：多智能体消息的 speakerId / presence / 可见性白名单都引用它
+      const rawLorebook = Array.isArray(worldData.lorebook) ? normalizeImportedLorebook(worldData.lorebook, true) : []
       const worldStore = useWorldStore()
       const world = await worldStore.createWorld(name, worldSetting, panelSchema, rawLorebook, worldData.multiAgent === true)
 
@@ -963,7 +1012,7 @@ export const useAdventureStore = defineStore('adventure', {
         for (const sp of rawSPs) {
           if (!sp || typeof sp.name !== 'string') continue
           const origPageIndex = typeof sp.pageIndex === 'number' ? sp.pageIndex : 0
-          const spLorebook = Array.isArray(sp.lorebook) ? normalizeImportedLorebook(sp.lorebook) : undefined
+          const spLorebook = Array.isArray(sp.lorebook) ? normalizeImportedLorebook(sp.lorebook, true) : undefined
           // 页面快照同样重新映射 index，保证读档能完整恢复故事页面
           const spPages = Array.isArray(sp.pages)
             ? (sp.pages as Array<Record<string, unknown>>)
@@ -1010,15 +1059,26 @@ export const useAdventureStore = defineStore('adventure', {
         const origCurrentIndex = typeof data.currentIndex === 'number' ? data.currentIndex : 0
         const currentIndex =
           indexMap.get(origCurrentIndex) ?? Math.max(0, Math.min(origCurrentIndex, validRawPages.length - 1))
+        const normalizeBans = (v: unknown): BannedEvent[] =>
+          Array.isArray(v)
+            ? v.filter(
+                (b): b is BannedEvent =>
+                  !!b && typeof b === 'object' &&
+                  typeof (b as BannedEvent).text === 'string' &&
+                  typeof (b as BannedEvent).roundsLeft === 'number',
+              ).map((b) => ({ text: b.text, roundsLeft: b.roundsLeft }))
+            : []
+        const bans = normalizeBans(data.bannedEvents)
         await putState({
           worldId: world.id,
           currentSave,
           currentIndex,
+          bannedEvents: bans.length > 0 ? bans : undefined,
           createdAt: Date.now(),
           updatedAt: Date.now(),
         })
 
-        // 多智能体：恢复消息流与角色私有状态
+        // 多智能体：恢复消息流、角色私有状态、禁令与按消息快照
         const maRaw = data.multiAgent as Record<string, any> | undefined
         if (worldData.multiAgent === true && maRaw && maRaw.maState && typeof maRaw.maState === 'object') {
           const maState = { ...(maRaw.maState as MaState), worldId: world.id }
@@ -1031,7 +1091,13 @@ export const useAdventureStore = defineStore('adventure', {
             worldId: world.id,
           })) as StoryMessage[]
           await useMaStore().restoreSnapshot(world.id, maState, agents, messages)
-          await useMaStore().clearSnapshots(world.id)
+          if (bans.length > 0) await useMaStore().patchMa({ bannedEvents: bans })
+          const snaps = (Array.isArray(maRaw.snapshots) ? maRaw.snapshots : [])
+            .map((s: any) => (s && typeof s === 'object' ? { ...s, worldId: world.id } : null))
+            .filter((s: any): s is MaMessageSnapshot =>
+              !!s && typeof s.seq === 'number' && !!s.ma && Array.isArray(s.agents),
+            )
+          await useMaStore().importSnapshots(snaps)
         }
       } catch (e) {
         await worldStore.removeWorld(world.id)

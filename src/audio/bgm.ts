@@ -293,8 +293,11 @@ export function isBgmFromDlc(dlcId: string): boolean {
 
 export function clearBgmCache(dlcId: string): void {
   const prefix = `${dlcId}/`
-  for (const key of uriCache.keys()) {
-    if (key.startsWith(prefix)) uriCache.delete(key)
+  for (const [key, uri] of uriCache.entries()) {
+    if (!key.startsWith(prefix)) continue
+    // Web 端缓存的是 Blob URL，删除缓存时须释放，避免重复导入 DLC 造成内存泄漏
+    if (uri.startsWith('blob:')) URL.revokeObjectURL(uri)
+    uriCache.delete(key)
   }
   for (const key of sceneTrack.keys()) {
     if (key.startsWith(prefix)) sceneTrack.delete(key)

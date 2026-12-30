@@ -447,7 +447,7 @@ export async function generateAction(
     if (e instanceof AIError && e.truncated) {
       // 输出被截断：按用户设置的策略自动降级重试，避免再次截断
       onRecoverStart?.()
-      return recoverAction(world, currentSave, userInput, lastNarration, config, detailedBag, narrativeSpeed, unseenNpc, onNarration)
+      return recoverAction(world, currentSave, userInput, lastNarration, config, detailedBag, narrativeSpeed, unseenNpc, onNarration, extraInstruction)
     }
     throw e
   }
@@ -500,8 +500,9 @@ export function applySavePatch(base: SaveData, patch: unknown): SaveData {
   const out: SaveData = JSON.parse(JSON.stringify(base)) as SaveData
   const p = (patch ?? {}) as Record<string, any>
   if (p.panel && typeof p.panel === 'object' && !Array.isArray(p.panel)) {
+    // out.panel 已按 panelSchema 归一化，只接受既有键，防止 AI 输出多余字段污染存档
     for (const [k, v] of Object.entries(p.panel)) {
-      if (typeof v === 'string' || typeof v === 'number') {
+      if ((typeof v === 'string' || typeof v === 'number') && Object.prototype.hasOwnProperty.call(out.panel, k)) {
         (out.panel as Record<string, string | number>)[k] = v
       }
     }
@@ -562,6 +563,7 @@ async function recoverAction(
   narrativeSpeed: NarrativeSpeed,
   unseenNpc?: LoreEntry,
   onNarration?: (delta: string) => void,
+  extraInstruction?: string,
 ): Promise<AIResponse> {
   const { min, max } = narrationRange(config)
   const system = buildActionSystemPrompt(min, max, world, detailedBag, true)
@@ -574,7 +576,10 @@ async function recoverAction(
       { role: 'system', content: system },
       {
         role: 'user',
-        content: buildActionRecoverySplitNarrationPrompt(world, currentSave, userInput, lastNarration, narrativeSpeed, rules, loreCfg, unseenNpc),
+        content: [
+          buildActionRecoverySplitNarrationPrompt(world, currentSave, userInput, lastNarration, narrativeSpeed, rules, loreCfg, unseenNpc),
+          extraInstruction,
+        ].filter((x) => !!x && String(x).trim()).join('\n\n'),
       },
     ],
     config,

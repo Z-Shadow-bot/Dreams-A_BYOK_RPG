@@ -1,8 +1,8 @@
 import { Capacitor } from '@capacitor/core'
 import { Filesystem, Directory } from '@capacitor/filesystem'
 import { unzipSync, strFromU8 } from 'fflate'
-import type { DlcManifest, PanelField, LoreEntry } from '@/types'
-import { createId } from '@/types'
+import type { DlcManifest, PanelField } from '@/types'
+import { normalizeExternalLorebook } from '@/utils/lore'
 import { idbPut, idbDeletePrefix } from '@/utils/idb'
 
 const isNative = Capacitor.isNativePlatform()
@@ -39,22 +39,6 @@ function normalizePanelSchema(raw: unknown): PanelField[] {
       type: f.type === 'number' ? 'number' : 'text',
       unit: typeof f.unit === 'string' && f.unit.trim() ? f.unit.trim() : undefined,
     })
-  }
-  return result
-}
-
-function normalizeLorebook(raw: unknown): LoreEntry[] {
-  if (!Array.isArray(raw)) return []
-  const result: LoreEntry[] = []
-  for (const item of raw) {
-    const e = (item ?? {}) as Record<string, unknown>
-    const content = typeof e.content === 'string' && e.content.trim() ? e.content.trim() : ''
-    if (!content) continue
-    const tags = Array.isArray(e.tags)
-      ? e.tags.filter((t): t is string => typeof t === 'string').map((t) => t.trim()).filter((t) => !!t)
-      : []
-    const title = typeof e.title === 'string' && e.title.trim() ? e.title.trim() : undefined
-    result.push({ id: createId(), title, tags, content, required: !!e.required, fixed: e.fixed === true ? true : undefined, links: Array.isArray(e.links) ? e.links.filter((t): t is string => typeof t === 'string').map((t) => t.trim()).filter((t) => !!t) : undefined, hidden: e.hidden === true ? true : undefined, isLocation: e.isLocation === true ? true : undefined, isCharacter: e.isCharacter === true ? true : undefined })
   }
   return result
 }
@@ -99,13 +83,18 @@ export function parseDlcZip(zipBytes: Uint8Array): ParsedDlc {
   if (!manifest || manifest.type !== 'dreams-dlc') {
     throw new Error('这不是有效的 Dreams DLC 包')
   }
+  if (typeof manifest.dlcId === 'string' && manifest.dlcId.trim()) {
+    manifest.dlcId = manifest.dlcId.trim()
+  } else {
+    delete manifest.dlcId
+  }
   const name = typeof manifest.world?.name === 'string' ? manifest.world.name.trim() : ''
   const worldSetting = typeof manifest.world?.worldSetting === 'string' ? manifest.world.worldSetting : ''
   const panelSchema = normalizePanelSchema(manifest.world?.panelSchema)
   if (!name || !worldSetting || panelSchema.length === 0) {
     throw new Error('DLC 内的世界信息不完整（缺少名称、设定或面板字段）')
   }
-  const lorebook = normalizeLorebook(manifest.world?.lorebook)
+  const lorebook = normalizeExternalLorebook(manifest.world?.lorebook)
   manifest.world.lorebook = lorebook.length ? lorebook : undefined
 
   let sceneField =
@@ -163,7 +152,7 @@ export function parseDlcZip(zipBytes: Uint8Array): ParsedDlc {
   return { manifest, bgm, bgmBytes }
 }
 
-// 把 DLC 音乐以二进制形式写入 Documents 目录
+// 把 DLC 音乐以二进制形式写入 Data 目录
 export async function persistDlcAudio(dlcId: string, bgmBytes: Record<string, Uint8Array>): Promise<void> {
   const entries = Object.entries(bgmBytes)
   console.log(`[dlc] persistDlcAudio: dlcId=${dlcId} ${entries.length}个文件`)
