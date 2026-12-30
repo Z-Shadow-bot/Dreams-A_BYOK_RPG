@@ -360,7 +360,20 @@ export async function deleteMaSnapshotsFrom(worldId: string, fromSeq: number): P
   })
 }
 
-// 清空某世界的全部快照（新一轮开始时调用，防止无限增长）
+// 删除 seq < beforeSeq 的快照（按「最大允许回退」滚动裁剪）
+export async function deleteMaSnapshotsBefore(worldId: string, beforeSeq: number): Promise<void> {
+  const keys = await withStore<IDBValidKey[]>(STORES.maSnapshots, 'readonly', (s) => {
+    const idx = s.index('worldId_seq')
+    const range = IDBKeyRange.bound([worldId, 0], [worldId, beforeSeq - 1])
+    return req(idx.getAllKeys(range))
+  })
+  if (keys.length === 0) return
+  await withStore(STORES.maSnapshots, 'readwrite', (s) => {
+    for (const k of keys) s.delete(k)
+  })
+}
+
+// 清空某世界的全部快照（读档/导入/重新开始/改写截断时调用）
 export async function clearMaSnapshots(worldId: string): Promise<void> {
   const keys = await withStore<IDBValidKey[]>(STORES.maSnapshots, 'readonly', (s) =>
     req(s.index('worldId').getAllKeys(worldId)),

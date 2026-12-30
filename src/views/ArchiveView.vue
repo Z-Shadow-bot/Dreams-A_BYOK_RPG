@@ -29,11 +29,15 @@ const novelToEdited = ref(false)
 const editingSpId = ref<string | null>(null)
 const editingSpName = ref('')
 const autoSaveIntervalInput = ref(10)
+const currentAutoSaveInterval = computed(() =>
+  isMultiWorld.value ? settings.maAutoSaveInterval : settings.autoSaveInterval,
+)
 
 function onIntervalInput() {
   const v = Math.round(autoSaveIntervalInput.value)
   if (Number.isFinite(v) && v >= 1) {
-    void settings.setAutoSaveInterval(v)
+    if (isMultiWorld.value) void settings.setMaAutoSaveInterval(v)
+    else void settings.setAutoSaveInterval(v)
   }
 }
 
@@ -43,9 +47,9 @@ watch(() => adventure.currentIndex, (idx) => {
   if (!novelToEdited.value) novelTo.value = current
 })
 
-watch(() => settings.autoSaveInterval, (v) => {
+watch(currentAutoSaveInterval, (v) => {
   autoSaveIntervalInput.value = v
-})
+}, { immediate: true })
 
 async function save() {
   if (saving.value) return
@@ -313,7 +317,7 @@ async function exportNovel() {
         class="page-input interval-input"
         @input="onIntervalInput"
       />
-      <span class="auto-save-hint">页/次</span>
+      <span class="auto-save-hint">{{ isMultiWorld ? '条/次' : '页/次' }}</span>
     </label>
 
     <p v-if="importError" class="restart-error">⚠ {{ importError }}</p>

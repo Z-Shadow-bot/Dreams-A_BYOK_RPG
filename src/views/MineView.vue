@@ -55,12 +55,14 @@ const maForm = reactive({
   heartbeat: 3,
   personaThreshold: 3000,
   memoryThreshold: 1200,
+  maxRollback: 20,
 })
 watchEffect(() => {
   maForm.autoAdvance = settings.maAutoAdvance
   maForm.heartbeat = settings.maNarratorHeartbeat
   maForm.personaThreshold = settings.maPersonaThreshold
   maForm.memoryThreshold = settings.maMemoryThreshold
+  maForm.maxRollback = settings.maMaxRollback
 })
 function onMaAutoAdvanceInput(e: Event) {
   const n = Number((e.target as HTMLInputElement).value)
@@ -81,6 +83,10 @@ function onMaDispatchModeChange(e: Event) {
 function onMaMemoryThresholdInput(e: Event) {
   const n = Number((e.target as HTMLInputElement).value)
   if (Number.isFinite(n) && n >= 0) void settings.setMaMemoryThreshold(n)
+}
+function onMaMaxRollbackInput(e: Event) {
+  const n = Number((e.target as HTMLInputElement).value)
+  if (Number.isFinite(n)) void settings.setMaMaxRollback(n)
 }
 
 interface ModelPreset {
@@ -868,6 +874,24 @@ async function doClearLog() {
             />
           </div>
           <p class="setting-hint">智能体「记忆」超过该字数时压缩，保留近期原文、更早内容转摘要（0 = 关闭，默认 1200）</p>
+        </div>
+        <div class="setting-row">
+          <div class="setting-control">
+            <label class="field-label">最大允许回退</label>
+            <input
+              v-model.number="maForm.maxRollback"
+              class="input"
+              type="number"
+              min="0"
+              max="100"
+              step="1"
+              @change="onMaMaxRollbackInput"
+            />
+          </div>
+          <p class="setting-hint">
+            自动保存最近 n 条消息的快照，决定长按「回退 / 改写」能回到多远（0–100，默认 20；0 = 不保存快照）。
+            数值越大可回退越多，但占用的本地存储也越大；仅影响新产生的快照，不会补记历史消息。
+          </p>
         </div>
       </template>
     </section>

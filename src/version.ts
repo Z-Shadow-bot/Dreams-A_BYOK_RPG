@@ -1,5 +1,5 @@
 // 应用版本号与更新日志（发版时在此维护）
-export const APP_VERSION = '2.4.0'
+export const APP_VERSION = '2.4.1'
 
 export interface ChangelogEntry {
   version: string
@@ -8,6 +8,15 @@ export interface ChangelogEntry {
 }
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '2.4.1',
+    date: '2026-12-30',
+    items: [
+      '「我的 - 多智能体模式」新增「最大允许回退」（默认 20，范围 0–100，0 = 关闭）：自动按最近 n 条消息滚动保留快照，长按「回退 / 改写」现在可跨轮覆盖更长的剧情范围，不再只限于最近一轮',
+      '多智能体自动存档适配：沿用「存档」页原有的自动存档勾选框与间隔输入框，按当前世界模式自动切换显示「条/次」（默认 30）或「页/次」（默认 10）；多智能体每产生新消息按消息数触发存档，存档点仍完整包含消息流、角色记忆与世界书',
+      '玩法说明与回退越界提示同步更新：说明可回退范围由「最大允许回退」控制',
+    ],
+  },
   {
     version: '2.4.0',
     date: '2026-12-27',

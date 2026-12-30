@@ -36,6 +36,8 @@ const MA_PERSONA_THRESHOLD_KEY = 'ma_persona_threshold'
 const MA_MEMORY_THRESHOLD_KEY = 'ma_memory_threshold'
 const MA_DISPATCH_MODE_KEY = 'ma_dispatch_mode'
 const MA_GOD_VIEW_KEY = 'ma_god_view'
+const MA_MAX_ROLLBACK_KEY = 'ma_max_rollback'
+const MA_AUTO_SAVE_INTERVAL_KEY = 'ma_auto_save_interval'
 const LORE_MEMORY_THRESHOLD_KEY = 'lore_memory_threshold'
 const LORE_COMPRESS_THRESHOLD_KEY = 'lore_compress_threshold'
 const OPTION_COUNT_KEY = 'option_count'
@@ -98,6 +100,8 @@ export const useSettingsStore = defineStore('settings', {
     // 调度方式：director=每拍都调导演；hybrid=本地打分优先（省 token）；solo=一对一快速（仅 1 名 NPC 时生效）
     maDispatchMode: 'director' as 'director' | 'hybrid' | 'solo',
     maGodView: false, // 上帝视角：显示角色不知情的消息与旁白伏笔
+    maMaxRollback: 20, // 多智能体：保留最近多少条消息的快照（0 = 关闭；越大回退/改写空间越大）
+    maAutoSaveInterval: 30, // 多智能体：每多少条消息自动存档一次（默认 30）
     optionCount: 3, // 每轮选项数量上限
     fontSize: 16, // 正文字体大小（px）
     textColor: '#ffffff', // 全局文本颜色
@@ -276,6 +280,18 @@ export const useSettingsStore = defineStore('settings', {
         this.maGodView = v === true
       } catch {
         this.maGodView = false
+      }
+      try {
+        const v = await getSetting<number>(MA_MAX_ROLLBACK_KEY)
+        this.maMaxRollback = typeof v === 'number' && isFinite(v) && v >= 0 && v <= 100 ? Math.round(v) : 20
+      } catch {
+        this.maMaxRollback = 20
+      }
+      try {
+        const v = await getSetting<number>(MA_AUTO_SAVE_INTERVAL_KEY)
+        this.maAutoSaveInterval = typeof v === 'number' && isFinite(v) && v >= 1 && v <= 100 ? Math.round(v) : 30
+      } catch {
+        this.maAutoSaveInterval = 30
       }
       try {
         const oc = await getSetting<number>(OPTION_COUNT_KEY)
@@ -521,6 +537,16 @@ export const useSettingsStore = defineStore('settings', {
     async setMaGodView(v: boolean) {
       this.maGodView = v === true
       try { await putSetting(MA_GOD_VIEW_KEY, this.maGodView) } catch { /* ignore */ }
+    },
+    async setMaMaxRollback(v: number) {
+      const n = typeof v === 'number' && isFinite(v) && v >= 0 && v <= 100 ? Math.round(v) : 20
+      this.maMaxRollback = n
+      try { await putSetting(MA_MAX_ROLLBACK_KEY, n) } catch { /* ignore */ }
+    },
+    async setMaAutoSaveInterval(v: number) {
+      const n = typeof v === 'number' && isFinite(v) && v >= 1 && v <= 100 ? Math.round(v) : 30
+      this.maAutoSaveInterval = n
+      try { await putSetting(MA_AUTO_SAVE_INTERVAL_KEY, n) } catch { /* ignore */ }
     },
     async setOptionCount(v: number) {
       const n = typeof v === 'number' && isFinite(v) && v >= 0 ? Math.round(v) : 3

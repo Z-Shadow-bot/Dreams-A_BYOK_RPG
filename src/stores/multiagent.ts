@@ -12,6 +12,7 @@ import {
   listMaSnapshots,
   putMaSnapshot,
   deleteMaSnapshotsFrom,
+  deleteMaSnapshotsBefore,
   clearMaSnapshots,
 } from '@/db'
 import { createId, NARRATOR_ID, PLAYER_ID, CROWD_ID } from '@/types'
@@ -115,7 +116,7 @@ export const useMaStore = defineStore('multiagent', {
     beatsTotal: 0,
     pendingOnce: '', // 本次提交的一次性指令指示（跳过/换场/回顾），用完即清
     // ===== 按消息快照（长按回退/改写）=====
-    snapshots: [] as MaMessageSnapshot[], // 仅为当前轮的消息保存「写入前」快照
+    snapshots: [] as MaMessageSnapshot[], // 按「最大允许回退」滚动保存最近 N 条消息的「写入前」快照
     turnId: '', // 当前轮次标识（新一轮开始清空旧快照）
     maEpoch: 0, // 回退/改写恢复时递增，作废旧异步写回
     snapshotSave: undefined as SaveData | undefined, // 视图层同步的最新存档，供拍快照用
@@ -173,7 +174,7 @@ export const useMaStore = defineStore('multiagent', {
         this.agents = await listAgents(worldId)
         this.messages = await listMessages(worldId)
         this.snapshots = await listMaSnapshots(worldId)
-        this.turnId = this.snapshots[0]?.turnId ?? ''
+        this.turnId = this.snapshots[this.snapshots.length - 1]?.turnId ?? ''
         await this.ensureSystemAgents()
         // 条目改名后让 agent.name 跟随（世界书是名字的唯一来源）
         const world = useWorldStore().currentWorld
@@ -318,13 +319,23 @@ export const useMaStore = defineStore('multiagent', {
     },
 
     // ===== 按消息快照（长按回退/改写）=====
-    // 视图层在新一轮开始前调用：清空上一轮的快照，同步当前存档基线
+    // 视图层在新一轮开始前调用：只更新轮次与存档基线，不清空跨轮滚动快照
     async beginTurn(save?: SaveData) {
-      const worldId = this.worldId
-      if (worldId) await clearMaSnapshots(worldId)
-      this.snapshots = []
       this.turnId = createId()
       this.snapshotSave = save ? clone(save) : undefined
+      await this.pruneSnapshots()
+    },
+
+    // 按设置「最大允许回退」滚动裁剪快照，仅保留最近 N 条
+    async pruneSnapshots() {
+      const worldId = this.worldId
+      if (!worldId) return
+      const max = Math.max(0, Math.min(100, Math.round(useSettingsStore().maMaxRollback)))
+      const drop = Math.max(0, this.snapshots.length - max)
+      if (drop === 0) return
+      const keep = this.snapshots.slice(drop)
+      await deleteMaSnapshotsBefore(worldId, keep[0]?.seq ?? Number.MAX_SAFE_INTEGER)
+      this.snapshots = keep
     },
 
     // 每拍应用 patchSave 后由视图层同步最新存档，保证后续快照的 save 不滞后
@@ -352,6 +363,7 @@ export const useMaStore = defineStore('multiagent', {
       const worldId = this.worldId
       const ma = this.ma
       if (!worldId || !ma) return
+      if (useSettingsStore().maMaxRollback <= 0) return
       const world = useWorldStore().currentWorld
       if (!this.turnId) this.turnId = createId()
       const snap: MaMessageSnapshot = {
@@ -368,6 +380,7 @@ export const useMaStore = defineStore('multiagent', {
       await putMaSnapshot(snap)
       this.snapshots.push(snap)
       this.snapshots.sort((a, b) => a.seq - b.seq)
+      await this.pruneSnapshots()
     },
 
     // 恢复某个快照对应的完整状态；返回该快照的存档供视图层恢复 adventure.currentSave

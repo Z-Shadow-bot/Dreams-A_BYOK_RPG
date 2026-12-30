@@ -783,12 +783,23 @@ export const useAdventureStore = defineStore('adventure', {
     async autoSaveIfDue(pageNumber: number) {
       const worldId = this.worldId
       const world = useWorldStore().currentWorld
-      if (!worldId || !this.currentSave || !world) return
+      if (!worldId || !this.currentSave || !world || world.multiAgent) return
       const s = useSettingsStore()
       if (!s.autoSave || pageNumber < 1) return
       const interval = Math.max(1, Math.round(s.autoSaveInterval) || 10)
       if (pageNumber % interval !== 0) return
       await this.createSavePoint(`自动存档-${pageNumber}`)
+    },
+    // 多智能体：按消息数触发自动存档（页数恒为 1，不能沿用普通模式的按页计数）
+    async maAutoSaveIfDue(messageCount: number) {
+      const worldId = this.worldId
+      const world = useWorldStore().currentWorld
+      if (!worldId || !this.currentSave || !world?.multiAgent) return
+      const s = useSettingsStore()
+      if (!s.autoSave || messageCount < 1) return
+      const interval = Math.max(1, Math.round(s.maAutoSaveInterval) || 30)
+      if (messageCount % interval !== 0) return
+      await this.createSavePoint(`自动存档-${messageCount}条`)
     },
     async exportAdventure(): Promise<unknown | null> {
       const world = useWorldStore().currentWorld

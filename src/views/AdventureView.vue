@@ -81,14 +81,19 @@ function maSend() {
   const v = input.value.trim()
   input.value = ''
   void (async () => {
-    // 新一轮开始：清空上一轮快照并同步存档基线
+    // 新一轮开始：同步存档基线并裁剪滚动快照
+    const beforeCount = ma.messages.length
     await ma.beginTurn(cloneSave())
     await ma.submit(v || undefined, async () => {
-      // 每拍结束即应用存档变更，保证轮内快照里的存档不滞后
+      // 每条消息写回后即应用存档变更，保证轮内快照里的存档不滞后
       await applyMaSavePatch()
       syncSceneValue()
     })
     syncSceneValue()
+    // 多智能体自动存档按消息数触发（仅在本轮确实产生新消息时判定，避免空推进重复存档）
+    if (ma.messages.length > beforeCount) {
+      await adventure.maAutoSaveIfDue(ma.messages.length)
+    }
   })()
 }
 // 每拍结束后应用旁白产生的存档变更（面板/背包/位置等）
@@ -157,7 +162,7 @@ async function confirmMaRollback() {
       await restoreMaSave(save)
       closeMaModals()
     } else {
-      maActionError.value = '该消息没有可用的回退快照（仅支持最近一轮）'
+      maActionError.value = '该消息没有可用的回退快照（超出「最大允许回退」范围或已被改写截断）'
     }
   } finally {
     maBusy.value = false
